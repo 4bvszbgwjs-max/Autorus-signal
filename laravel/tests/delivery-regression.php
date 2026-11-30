@@ -637,37 +637,78 @@ $cases = [
         $empty = $createChannel();
         $message = $request('POST', 'message', ['subject' => 'Metrics fixture'], 200)['data'][0];
         $sending = $request('POST', 'sending', ['channel' => $active, 'content' => 'Metrics fixture'], 201)['data'];
-        DB::table('messages')->where('id', $message['id'])->update(['status' => 7]);
+        DB::table('messages')->where('id', $message['id'])->update(['status' => 8]);
         DB::table('sendings')->where('id', $sending['id'])->update(['status' => 3]);
+        $oldest = $request('POST', 'sending', ['channel' => $active, 'content' => 'Ready', 'destination' => 'synthetic'], 201)['data'];
+        $ready = DB::table('sendings')->where('id', $oldest['id']);
+        (clone $ready)->update(['mustBeSend' => now()->subMinutes(10), 'createdAt' => now()->subMinutes(10), 'retryAt' => now()->addHour()]);
         $previousCacheSeconds = config('homer.metrics_cache_seconds');
         config(['homer.metrics_cache_seconds' => 10]);
-        Cache::forget('homer:metrics:v1');
+        Cache::forget('homer:metrics:v2');
         $response = $kernel->handle(Request::create('/metrics'));
         $body = $response->getContent();
         foreach ([
-            'homer_sendings_statistics_channel{Channel="'.$active.'"} 1',
+            'homer_sendings_statistics_channel{Channel="'.$active.'"} 2',
             'homer_sendings_statistics_channel{Channel="'.$empty.'"} 0',
             'homer_sendings_statistics_status{Status="SENT"} 1',
-            'homer_messages_statistics{Status="DELIVERED"} 1',
-            'homer_messages_statistics{Status="ARCHIVED"} 0',
+            'homer_messages_statistics{Status="DELIVERED"} 0',
+            'homer_messages_statistics{Status="READ"} 1',
+            'homer_delivery_oldest_ready_seconds 0',
         ] as $sample) {
             if ($response->getStatusCode() !== 200 || ! str_contains($body, $sample."\n")) {
                 throw new RuntimeException('Unexpected Prometheus metric: '.$sample);
             }
         }
         DB::table('sendings')->where('id', $sending['id'])->update(['status' => 4]);
+        (clone $ready)->update(['retryAt' => now()->subSeconds(60)]);
         try {
             if ($kernel->handle(Request::create('/metrics'))->getContent() !== $body) {
                 throw new RuntimeException('The second scrape did not reuse the cached metrics.');
             }
             config(['homer.metrics_cache_seconds' => 0]);
             $updated = $kernel->handle(Request::create('/metrics'))->getContent();
-            if (! str_contains($updated, 'homer_sendings_statistics_status{Status="UNSENT"} 1'."\n")) {
+            if (! str_contains($updated, 'homer_sendings_statistics_status{Status="UNSENT"} 1'."\n")
+                || ! preg_match('/^homer_delivery_oldest_ready_seconds (\d+)$/m', $updated, $age)
+                || (int) $age[1] < 59 || (int) $age[1] > 70) {
                 throw new RuntimeException('The scrape did not read current metrics with caching disabled.');
             }
         } finally {
             config(['homer.metrics_cache_seconds' => $previousCacheSeconds]);
-            Cache::forget('homer:metrics:v1');
+            Cache::forget('homer:metrics:v2');
+        }
+    },
+    'single message deletion cancels pending children and preserves delivery history' => function () use ($app, $request, $createChannel): void {
+        $channel = $createChannel();
+        $parent = $request('POST', 'message', ['eventId' => 'deleted-with-children'], 200)['data'][0];
+        $payload = ['channel' => $channel, 'content' => 'Synthetic cancellation', 'destination' => 'synthetic-recipient'];
+        $pending = [];
+        foreach ([0, 1] as $status) {
+            $child = $request('POST', 'sending', $payload + ['message' => $parent['id']], 201)['data'];
+            DB::table('sendings')->where('id', $child['id'])->update(['status' => $status, 'retryAt' => now()]);
+            $pending[] = $child['id'];
+        }
+        $history = $request('POST', 'sending', $payload + ['message' => $parent['id']], 201)['data'];
+        DB::table('sendings')->where('id', $history['id'])->update(['status' => 7, 'uuid' => 'synthetic-provider-id']);
+        $standalone = $request('POST', 'sending', $payload, 201)['data'];
+
+        DB::table('sendings')->where('id', $pending[0])->update(['claimedAt' => now()]);
+        $request('DELETE', 'message/'.$parent['id'], [], 409);
+        if (DB::table('sendings')->whereIn('id', $pending)->where('message', $parent['id'])->count() !== 2) {
+            throw new RuntimeException('A rejected deletion changed the child records.');
+        }
+        DB::table('sendings')->where('id', $pending[0])->update(['claimedAt' => null]);
+        $request('DELETE', 'message/'.$parent['id'], [], 204);
+
+        if (DB::table('sendings')->whereIn('id', $pending)->whereNull('message')->whereNull('retryAt')
+                ->where('status', 4)->where('deliveryError', 'message_deleted')->count() !== 2
+            || ! DB::table('sendings')->where('id', $history['id'])->whereNull('message')
+                ->where('uuid', 'synthetic-provider-id')->where('status', 7)->exists()) {
+            throw new RuntimeException('Deletion did not safely cancel pending sendings or changed delivery history.');
+        }
+        $delivery = $app->make(App\Notifications\DeliverSendings::class);
+        if ($delivery->batch(10) !== 1 || DB::table('sendings')->where('id', $standalone['id'])->value('attempts') !== 1
+            || DB::table('sendings')->whereIn('id', $pending)->where('attempts', '<>', 0)->exists()) {
+            throw new RuntimeException('The worker claimed a cancelled delivery or skipped a standalone sending.');
         }
     },
     'worker cancellation and stale claims' => function () use ($app, $request, $createChannel): void {
@@ -692,6 +733,68 @@ $cases = [
         if ((int) $settled->status !== 5 || $settled->deliveryError !== 'delivery_outcome_unknown' || (int) $settled->attempts !== 0
             || (int) DB::table('sendings')->where('id', $recent['id'])->value('status') !== 2) {
             throw new RuntimeException('The worker did not settle only the stale sending without repeating delivery.');
+        }
+    },
+    'Firebase v1 shares an OAuth token, refreshes after rejection and respects expiry' => function () use ($app): void {
+        $oauth = 'https://oauth2.googleapis.com/token';
+        $push = 'https://fcm.googleapis.com/v1/projects/synthetic/messages:send';
+        $originalStore = Cache::getDefaultDriver();
+        Cache::setDefaultDriver('array');
+        $now = now();
+        Carbon::setTestNow($now);
+        try {
+            $privateKey = '';
+            if (! openssl_pkey_export(openssl_pkey_new(['private_key_bits' => 2048]), $privateKey)) {
+                throw new RuntimeException('Could not generate a synthetic Firebase signing key.');
+            }
+            $account = ['client_email' => 'test@example.invalid', 'project_id' => 'synthetic', 'private_key' => $privateKey];
+            $config = ['serviceAccount' => $account];
+            $sample = (object) ['destination' => 'synthetic', 'subject' => 'Subject', 'content' => 'Test'];
+            $oauthCalls = 0;
+            Http::preventStrayRequests();
+            Http::fake([
+                $oauth => static function () use (&$oauthCalls) {
+                    return Http::response(['access_token' => 'synthetic-token-'.(++$oauthCalls), 'expires_in' => 300]);
+                },
+                $push => Http::sequence()
+                    ->push(['name' => 'sent-first'])
+                    ->push(['name' => 'sent-cached'])
+                    ->push([], 401)
+                    ->push(['name' => 'sent-refreshed'])
+                    ->push(['name' => 'sent-expired'])
+                    ->push([], 401)
+                    ->push([], 401),
+            ]);
+            $provider = $app->make(Providers::class);
+            $ids = [$provider->send('pushFirebase', $config, $sample, null), $provider->send('pushFirebase', $config, $sample, null)];
+            if ($oauthCalls !== 1) {
+                throw new RuntimeException('The token was requested for each push.');
+            }
+            $ids[] = $provider->send('pushFirebase', $config, $sample, null);
+            if ($oauthCalls !== 2) {
+                throw new RuntimeException('A rejected token was not refreshed exactly once.');
+            }
+            Carbon::setTestNow($now->copy()->addSeconds(271));
+            $ids[] = $provider->send('pushFirebase', $config, $sample, null);
+            if ($oauthCalls !== 3 || $ids !== ['sent-first', 'sent-cached', 'sent-refreshed', 'sent-expired']) {
+                throw new RuntimeException('Firebase did not refresh the token before the OAuth expiry.');
+            }
+            $headers = Http::recorded(fn (ProviderRequest $call) => $call->url() === $push)
+                ->map(fn (array $call) => $call[0]->header('Authorization')[0])->values()->all();
+            if ($headers !== array_map(fn (int $n) => 'Bearer synthetic-token-'.$n, [1, 1, 1, 2, 3])) {
+                throw new RuntimeException('Firebase used an unexpected bearer token.');
+            }
+            try {
+                $provider->send('pushFirebase', $config, $sample, null);
+                throw new RuntimeException('Firebase accepted a push rejected twice.');
+            } catch (DeliveryFailure $failure) {
+                if ($failure->getMessage() !== 'provider_http_401' || $oauthCalls !== 4) {
+                    throw new RuntimeException('Firebase retry on unauthorized responses was not bounded.');
+                }
+            }
+        } finally {
+            Carbon::setTestNow();
+            Cache::setDefaultDriver($originalStore);
         }
     },
     'HTTP provider request format and address checks' => function () use ($app): void {

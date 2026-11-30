@@ -3,7 +3,7 @@
 return [
     'brand' => 'Авторусь Сигнал',
     'message_types' => [0 => 'Сервисное', 1 => 'Заказы', 2 => 'Акции'],
-    'statuses' => ['Новое', 'Готово', 'Отправляется', 'Отправлено', 'Не отправлено', 'Не доставлено', 'Просрочено', 'Доставлено', 'Прочитано'],
+    'statuses' => array_map(static fn (\App\Notifications\NotificationStatus $status) => $status->label(), \App\Notifications\NotificationStatus::cases()),
     'resources' => [
         'recipient' => ['title' => 'Получатели', 'columns' => ['phone', 'name', 'email', 'isSubscribe'], 'fields' => [
             'phone' => ['Телефон', 'text'], 'name' => ['Имя', 'text'], 'email' => ['Электронная почта', 'text'],

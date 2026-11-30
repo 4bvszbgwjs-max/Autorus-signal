@@ -18,10 +18,10 @@ final class DeliverSendings
 
     public function __construct(private readonly Providers $providers) {}
 
-    public function batch(int $limit): int
+    public function batch(int $limit, ?callable $shouldStop = null): int
     {
         $this->finishStale($limit);
-        for ($processed = 0; $processed < $limit; $processed++) {
+        for ($processed = 0; $processed < $limit && ($shouldStop === null || ! $shouldStop()); $processed++) {
             $sending = $this->claim();
             if ($sending === null) {
                 break;

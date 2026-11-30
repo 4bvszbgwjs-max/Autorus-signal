@@ -41,7 +41,7 @@ Artisan::command('homer:consume {--once}', function (RabbitMq $rabbit, MessageIn
     return 0;
 })->purpose('Consume incoming notifications from RabbitMQ');
 
-Artisan::command('homer:deliver {--limit=100}', function (DeliverSendings $delivery): int {
+Artisan::command('homer:deliver {--limit=100} {--watch : Keep claiming due sendings until stopped}', function (DeliverSendings $delivery): int {
     $limit = filter_var($this->option('limit'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 1000]]);
     if ($limit === false) {
         $this->error('The batch limit must be between 1 and 1000.');
@@ -49,13 +49,34 @@ Artisan::command('homer:deliver {--limit=100}', function (DeliverSendings $deliv
         return 1;
     }
 
-    $this->info('Processed sendings: '.$delivery->batch($limit));
+    if (! $this->option('watch')) {
+        $this->info('Processed sendings: '.$delivery->batch($limit));
+
+        return 0;
+    }
+
+    $stopping = false;
+    if (extension_loaded('pcntl')) {
+        $this->trap([SIGTERM, SIGINT], function () use (&$stopping): void {
+            $stopping = true;
+        });
+    }
+    $shouldStop = static function () use (&$stopping): bool {
+        return $stopping;
+    };
+    while (! $stopping) {
+        if ($delivery->batch($limit, $shouldStop) === 0 && ! $stopping) {
+            sleep(1);
+        }
+    }
 
     return 0;
 })->purpose('Send due notifications through their configured providers');
 
 Schedule::command('homer:prepare')->everySecond()->runInBackground()->withoutOverlapping(5);
-Schedule::command('homer:deliver --limit=10')->everySecond()->runInBackground()->withoutOverlapping(5);
+if (config('homer.schedule_delivery')) {
+    Schedule::command('homer:deliver --limit=10')->everySecond()->runInBackground()->withoutOverlapping(5);
+}
 
 Artisan::command('homer:purge-expired {--limit=1000} {--dry-run : Count eligible messages without deleting them}', function (PurgeExpired $purge): int {
     $limit = filter_var($this->option('limit'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 1000]]);

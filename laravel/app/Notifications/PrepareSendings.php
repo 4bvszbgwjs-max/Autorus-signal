@@ -8,9 +8,6 @@ use Illuminate\Support\Facades\DB;
 
 final class PrepareSendings
 {
-    private const NEW = 0;
-    private const EXPIRED = 6;
-
     public function __construct(private readonly ScenarioRouting $routing) {}
 
     public function batch(int $limit): int
@@ -18,7 +15,7 @@ final class PrepareSendings
         return DB::transaction(function () use ($limit): int {
             $now = now();
             $messages = Resource::Message->query()
-                ->where('status', self::NEW)->where('isDeleted', false)
+                ->where('status', NotificationStatus::NEW->value)->where('isDeleted', false)
                 ->orderBy('id')->limit($limit)->lock('for update skip locked')->get();
             if ($messages->isEmpty()) {
                 return 0;
@@ -27,7 +24,7 @@ final class PrepareSendings
             [$expired, $active] = $messages->partition(fn ($message) => Carbon::parse($message->expire)->lte($now));
             if ($expired->isNotEmpty()) {
                 Resource::Message->query()->whereIn('id', $expired->pluck('id'))
-                    ->update(['status' => self::EXPIRED, 'updatedAt' => $now]);
+                    ->update(['status' => NotificationStatus::EXPIRED->value, 'updatedAt' => $now]);
             }
             if ($active->isEmpty()) {
                 return $messages->count();
@@ -103,7 +100,7 @@ final class PrepareSendings
                         'subject' => $message->subject,
                         'expire' => $message->expire,
                         'mustBeSend' => $message->mustBeSend,
-                        'status' => self::NEW,
+                        'status' => NotificationStatus::NEW->value,
                         'createdAt' => $now,
                         'updatedAt' => $now,
                     ];

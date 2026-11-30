@@ -49,6 +49,8 @@ services:
   web:
     extra_hosts:
       - "public.provider.invalid.=93.184.216.34"
+      - "oauth2.googleapis.com.=93.184.216.34"
+      - "fcm.googleapis.com.=93.184.216.34"
       - "private.provider.invalid.=10.0.0.1"
       - "mixed.provider.invalid.=93.184.216.34"
       - "mixed.provider.invalid.=10.0.0.1"
@@ -57,8 +59,8 @@ services:
       - "multicast.provider.invalid.=224.0.0.1"
 YAML
 
-"${compose[@]}" up -d --wait --wait-timeout 120
-for service in web consumer scheduler; do
+"${compose[@]}" up -d --wait --wait-timeout 120 web consumer
+for service in web consumer; do
     test "$("${compose[@]}" exec -T "$service" id -u)" = 10001
 done
 ssl_mode='require "vendor/autoload.php"; echo (require "config/database.php")["connections"]["pgsql"]["sslmode"];'
@@ -69,6 +71,14 @@ printf 'Bundled PostgreSQL remains available locally and external PostgreSQL def
 "${compose[@]}" exec -T web php tests/delivery-regression.php
 "${compose[@]}" exec -T web php tests/admin-transfer-regression.php
 "${compose[@]}" exec -T web php tests/admin-access-regression.php
+"${compose[@]}" exec -T web php tests/delivery-concurrency-regression.php
+# Migrations already succeeded above. Release the stopped test container before adding two workers.
+"${compose[@]}" rm -f migrate
+"${compose[@]}" up -d --no-deps --wait --wait-timeout 120 --scale delivery=2 scheduler delivery
+test "$("${compose[@]}" ps -q delivery | wc -l)" -eq 2
+for container in $("${compose[@]}" ps -q scheduler delivery); do
+    test "$(docker exec "$container" id -u)" = 10001
+done
 "${compose[@]}" exec -T web php < tests/smoke-compose.php
 
 # This stack has its own database. Stopping it must affect readiness, not liveness.
@@ -81,6 +91,6 @@ test "$ready_status" = 503
 printf 'Readiness returns 503 during a database outage and recovers after restart.\n'
 
 # Verify rollback and re-application of the release migrations on disposable data.
-"${compose[@]}" stop consumer scheduler
+"${compose[@]}" stop consumer scheduler delivery
 "${compose[@]}" exec -T web php artisan migrate:rollback --step=4 --force --no-interaction
 "${compose[@]}" exec -T web php artisan migrate --force --no-interaction

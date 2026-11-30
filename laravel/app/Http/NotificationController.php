@@ -5,6 +5,7 @@ namespace App\Http;
 use App\Notifications\DeliverSendings;
 use App\Notifications\MessageIntake;
 use App\Notifications\NotificationRecords;
+use App\Notifications\NotificationStatus as Status;
 use App\Notifications\Resource;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -109,11 +110,17 @@ final class NotificationController
 
     public function updateSendingStatus(Request $request, NotificationRecords $records): JsonResponse
     {
-        $statuses = ['sent' => 3, 'sending' => 3, 'unsent' => 4, 'undelivered' => 5, 'delivered' => 7];
+        $statuses = [
+            'sent' => Status::SENT->value,
+            'sending' => Status::SENT->value,
+            'unsent' => Status::UNSENT->value,
+            'undelivered' => Status::UNDELIVERED->value,
+            'delivered' => Status::DELIVERED->value,
+        ];
         $items = $this->payload($request);
         foreach ($items as $key => $item) {
             $item = array_change_key_case($item, CASE_LOWER);
-            $status = $item['status'] ?? 7;
+            $status = $item['status'] ?? Status::DELIVERED->value;
             $items[$key] = [
                 'uuid' => $item['uuid'] ?? $item['messageuuid'] ?? null,
                 'channel' => $item['channel'] ?? null,
@@ -166,7 +173,9 @@ final class NotificationController
                 $status = (int) $item['status'];
                 $current = $changes[$sending->id]['status'] ?? $sending->status;
                 // Evaluate repeated entries in their original order against the locked or staged status.
-                if ($status < 8 && $current > ($status < 7 ? 6 : 7)) {
+                $blocksDowngrade = ($current >= Status::READ->value && $status < Status::READ->value)
+                    || ($current >= Status::DELIVERED->value && $status < Status::DELIVERED->value);
+                if ($blocksDowngrade) {
                     continue;
                 }
                 $changes[$sending->id] = ['id' => $sending->id, 'status' => $status];

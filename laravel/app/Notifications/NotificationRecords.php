@@ -119,7 +119,15 @@ final class NotificationRecords
 
         DB::transaction(function () use ($query, $id): void {
             abort_if((clone $query)->lockForUpdate()->first() === null, 404);
-            $this->lockIdleSendingsForMessages(Resource::Sending->query()->where('message', $id));
+            $sendings = Resource::Sending->query()->where('message', $id);
+            $this->lockIdleSendingsForMessages($sendings);
+            // Finish pending children before the foreign key detaches them.
+            $sendings->whereIn('status', [NotificationStatus::NEW->value, NotificationStatus::READY->value])->update([
+                'status' => NotificationStatus::UNSENT->value,
+                'deliveryError' => 'message_deleted',
+                'retryAt' => null,
+                'updatedAt' => now(),
+            ]);
             $query->delete();
         }, 3);
     }

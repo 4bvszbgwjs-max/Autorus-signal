@@ -19,6 +19,7 @@ final class Providers
         private readonly RabbitMq $rabbit,
         private readonly ProviderHttpEndpoint $endpoint,
         private readonly ProviderDns $dns,
+        private readonly FirebaseAccessToken $firebaseTokens,
     ) {}
 
     public function send(string $sender, array $config, object $sending, ?object $message): string
@@ -183,16 +184,31 @@ final class Providers
             if (! is_array($account)) {
                 throw new DeliveryFailure('invalid_firebase_credentials');
             }
-            $token = $this->firebaseToken($account);
             $project = rawurlencode($this->required($account, 'project_id'));
-            $response = $this->http(['headers' => ['Authorization' => 'Bearer '.$token]], "https://fcm.googleapis.com/v1/projects/$project/messages:send", [
+            $url = "https://fcm.googleapis.com/v1/projects/$project/messages:send";
+            $payload = [
                 'message' => [
                     'token' => $sending->destination,
                     'notification' => ['title' => $sending->subject, 'body' => $sending->content ?? ''],
                     'data' => ['score' => $score],
                     'android' => ['ttl' => '3600s', 'priority' => 'HIGH', 'notification' => ['click_action' => $clickAction]],
                 ],
-            ], 'post')->json();
+            ];
+            $send = fn (string $token): Response => $this->http(
+                ['headers' => ['Authorization' => 'Bearer '.$token]], $url, $payload, 'post',
+            );
+            $token = $this->firebaseTokens->get($account);
+            try {
+                $response = $send($token);
+            } catch (DeliveryFailure $failure) {
+                if ($failure->getMessage() !== 'provider_http_401') {
+                    throw $failure;
+                }
+                // A 401 rejected the request before delivery. Refresh and retry once.
+                $token = $this->firebaseTokens->get($account, $token);
+                $response = $send($token);
+            }
+            $response = $response->json();
 
             return $response['name'] ?? null;
         }
@@ -213,41 +229,6 @@ final class Providers
         }
 
         return $response['results'][0]['message_id'] ?? $fallback;
-    }
-
-    private function firebaseToken(array $account): string
-    {
-        $encode = fn (string $value) => rtrim(strtr(base64_encode($value), '+/', '-_'), '=');
-        $now = time();
-        $url = 'https://oauth2.googleapis.com/token';
-        $jwt = $encode('{"alg":"RS256","typ":"JWT"}').'.'.$encode(json_encode([
-            'iss' => $this->required($account, 'client_email'),
-            'scope' => 'https://www.googleapis.com/auth/firebase.messaging',
-            'aud' => $url,
-            'iat' => $now,
-            'exp' => $now + 3600,
-        ], JSON_THROW_ON_ERROR));
-        $key = openssl_pkey_get_private($this->required($account, 'private_key'));
-        if ($key === false || ! openssl_sign($jwt, $signature, $key, OPENSSL_ALGO_SHA256)) {
-            throw new DeliveryFailure('invalid_firebase_credentials');
-        }
-        try {
-            $response = Http::asForm()->connectTimeout(3)->timeout(8)->withoutRedirecting()
-                ->withOptions($this->endpoint->options('oauth2.googleapis.com', 443))->post($url, [
-                'grant_type' => 'urn:ietf:params:oauth:grant-type:jwt-bearer',
-                'assertion' => $jwt.'.'.$encode($signature),
-            ]);
-        } catch (ConnectionException) {
-            throw new DeliveryFailure('firebase_token_unavailable', retry: true);
-        }
-        if ($response->status() === 429 || $response->serverError()) {
-            throw new DeliveryFailure('firebase_token_unavailable', retry: true);
-        }
-        if (! $response->successful() || ! is_string($response->json('access_token'))) {
-            throw new DeliveryFailure('firebase_token_rejected');
-        }
-
-        return $response->json('access_token');
     }
 
     private function http(array $config, string $url, array|object $data, string $default, array $query = []): Response

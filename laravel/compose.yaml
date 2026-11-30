@@ -1,6 +1,6 @@
 x-homer: &homer
   image: ${HOMER_IMAGE:-homer-octane:local}
-  environment:
+  environment: &homer-environment
     APP_NAME: Авторусь Сигнал
     APP_ENV: ${APP_ENV:-production}
     APP_DEBUG: "false"
@@ -111,8 +111,28 @@ services:
       rabbitmq:
         condition: service_healthy
 
+  delivery:
+    <<: *homer
+    entrypoint: ["php", "artisan"]
+    command: ["homer:deliver", "--watch", "--limit=10"]
+    healthcheck:
+      test: ["CMD", "php", "-r", "exit(str_contains(file_get_contents('/proc/1/cmdline'), 'homer:deliver') ? 0 : 1);"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    stop_grace_period: 90s
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
+
   scheduler:
     <<: *homer
+    environment:
+      <<: *homer-environment
+      HOMER_SCHEDULE_DELIVERY: "false"
     entrypoint: ["php", "artisan"]
     command: ["schedule:work"]
     healthcheck:

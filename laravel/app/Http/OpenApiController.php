@@ -71,6 +71,9 @@ final class OpenApiController
             $paths[$detail]['patch'] = $this->operation('patch_'.$resource, 200, $input, [404, 409]);
             $paths[$detail]['put'] = $this->operation('replace_'.$resource, 200, $resource === 'sending' ? $this->input($resource) : $input, [404, 409]);
             $paths[$detail]['delete'] = $this->operation('delete_'.$resource, 204, errors: [404, 409]);
+            if ($resource === 'message') {
+                $paths[$detail]['delete']['description'] = 'Cancels pending sendings and preserves sending history. Returns 409 if a sending is being delivered.';
+            }
             if ($resource === 'channel') {
                 $paths[$detail]['delete']['description'] = 'Disables the channel while retaining delivery history. Set isDeleted to false to enable it.';
                 $paths[$base]['get']['description'] = 'Use code as the channel identifier. The legacy id field is deprecated.';
@@ -93,6 +96,8 @@ final class OpenApiController
                 $operation, 200, $operation === 'list_recipient_phones' ? null : $singleOrBatch, [409],
             );
         }
+        $paths['/api/v1/message/bulk/remove/']['patch']['description'] =
+            'Deletes matching messages and their sendings. Returns 409 if a sending is being delivered.';
         $paths['/api/v1/sending/status/']['patch']['description'] =
             'Accepts provider statuses 3 through 8. The legacy sending alias maps to sent (3). Queue statuses 0 through 2 are rejected.';
         $paths['/api/v1/sending/status/']['patch']['security'] = [['callbackBearerAuth' => []]];

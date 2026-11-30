@@ -23,6 +23,7 @@ return [
     'rabbitmq_exchange' => env('RMQ_CREATE_MESSAGE_EXCHANGE'),
     'metrics_cache_seconds' => max(0, (int) env('HOMER_METRICS_CACHE_SECONDS', 10)),
     'metrics_token' => env('HOMER_METRICS_TOKEN'),
+    'schedule_delivery' => (bool) env('HOMER_SCHEDULE_DELIVERY', true),
     'purge_expired' => (bool) env('HOMER_PURGE_EXPIRED', false),
     'provider_smtp_relays' => $parseEndpoints((string) env('HOMER_PROVIDER_SMTP_RELAYS', '')),
     'provider_amqp_brokers' => $parseEndpoints((string) env('HOMER_PROVIDER_AMQP_BROKERS', '')),
