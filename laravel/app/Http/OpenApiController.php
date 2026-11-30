@@ -31,8 +31,8 @@ final class OpenApiController
             ]],
             '/metrics' => ['get' => [
                 'operationId' => 'getMetrics',
-                'security' => [],
-                'responses' => [200 => [
+                'security' => (string) config('homer.metrics_token') !== '' ? [['metricsBearerAuth' => []]] : [],
+                'responses' => [401 => ['description' => 'Invalid monitoring token when authentication is enabled'], 200 => [
                     'description' => 'Homer metrics in Prometheus text exposition format',
                     'content' => ['text/plain' => ['schema' => ['type' => 'string']]],
                 ]],
@@ -51,6 +51,8 @@ final class OpenApiController
                 'get' => $this->operation('get_'.$resource, 200),
             ];
             if ($resource === 'eventlog') {
+                $paths[$base]['get']['parameters'][] = ['name' => 'level', 'in' => 'query', 'schema' => ['type' => 'integer']];
+                $paths[$base]['get']['description'] = 'Returns delivery events including an integer level. Use the level parameter to filter them.';
                 continue;
             }
 
@@ -60,7 +62,7 @@ final class OpenApiController
                 : $input;
             $paths[$base]['post'] = $this->operation('create_'.$resource, $resource === 'message' ? 200 : 201, $create);
             if ($resource === 'message') {
-                $paths[$base]['post']['description'] = 'New notifications always start at status 0. Omit status from the request, including batch items.';
+                $paths[$base]['post']['description'] = 'New notifications start at status 0. Omit status. The response data contains only created notifications. Meta reports submitted, created and duplicates. A conflict on UUID rolls back the entire request.';
             }
             if ($resource === 'sending') {
                 $paths[$base]['post']['description'] = 'New sendings start at status 0. Omit status from the request.';
@@ -69,6 +71,10 @@ final class OpenApiController
             $paths[$detail]['patch'] = $this->operation('patch_'.$resource, 200, $input, [404, 409]);
             $paths[$detail]['put'] = $this->operation('replace_'.$resource, 200, $resource === 'sending' ? $this->input($resource) : $input, [404, 409]);
             $paths[$detail]['delete'] = $this->operation('delete_'.$resource, 204, errors: [404, 409]);
+            if ($resource === 'channel') {
+                $paths[$detail]['delete']['description'] = 'Disables the channel while retaining delivery history. Set isDeleted to false to enable it.';
+                $paths[$base]['get']['description'] = 'Use code as the channel identifier. The legacy id field is deprecated.';
+            }
             if (in_array($resource, ['message', 'sending'], true)) {
                 foreach (['patch', 'put'] as $method) {
                     $paths[$detail][$method]['description'] = 'Updates record data. Omit status from the request.';
@@ -88,7 +94,7 @@ final class OpenApiController
             );
         }
         $paths['/api/v1/sending/status/']['patch']['description'] =
-            'Accepts provider statuses as numbers from 3 through 8 or supported status names. Queue statuses 0 through 2 are rejected.';
+            'Accepts provider statuses 3 through 8. The legacy sending alias maps to sent (3). Queue statuses 0 through 2 are rejected.';
         $paths['/api/v1/sending/status/']['patch']['security'] = [['callbackBearerAuth' => []]];
 
         return response()->json([
@@ -100,6 +106,7 @@ final class OpenApiController
                 'securitySchemes' => [
                     'bearerAuth' => ['type' => 'http', 'scheme' => 'bearer'],
                     'callbackBearerAuth' => ['type' => 'http', 'scheme' => 'bearer', 'description' => 'Dedicated provider callback token.'],
+                    'metricsBearerAuth' => ['type' => 'http', 'scheme' => 'bearer', 'description' => 'Optional monitoring token.'],
                 ],
                 'schemas' => [
                     'Envelope' => [
@@ -131,10 +138,16 @@ final class OpenApiController
         $properties = array_fill_keys($required, $text);
         $properties += match ($resource) {
             'channel' => ['config' => [...$object, 'nullable' => true, 'description' => 'Read responses return an empty object. On update use null to clear stored settings.']],
-            'recipient' => ['applicationFirebaseToken' => [...$text, 'nullable' => true, 'description' => 'Read responses return an empty string. On update use null to clear the stored token.']],
+            'recipient' => [
+                'applicationFirebaseToken' => [...$text, 'nullable' => true, 'description' => 'Read responses return an empty string. On update use null to clear the stored token.'],
+                'telegramChatId' => [...$text, 'nullable' => true, 'description' => 'Telegram chat ID as a string or an @username supported by the Bot API.'],
+            ],
             'message' => [
                 'recipientId' => [...$text, 'description' => 'Optional when the delivery address is resolved from metadata.'],
                 'eventId' => $text,
+                'content' => [...$text, 'nullable' => true, 'description' => 'Maximum 256 KiB in UTF-8.'],
+                'htmlContent' => [...$text, 'nullable' => true, 'description' => 'Maximum 256 KiB in UTF-8.'],
+                'channels' => ['type' => 'array', 'items' => $text, 'description' => 'Requested channels before preparation. After preparation, reads return the resolved list.'],
                 'metadata' => ['oneOf' => [$object, ['type' => 'array', 'items' => new \stdClass]]],
             ],
             default => [],
@@ -153,7 +166,7 @@ final class OpenApiController
         $responses = [
             $status => ['description' => 'Success'] + ($status === 204 ? [] : ['content' => $content('Envelope')]),
         ];
-        foreach (array_unique([400, 401, ...$errors]) as $error) {
+        foreach (array_unique([400, 401, 429, ...($input !== null ? [413] : []), ...$errors]) as $error) {
             $responses[$error] = ['description' => 'Request rejected', 'content' => $content('Errors')];
         }
 

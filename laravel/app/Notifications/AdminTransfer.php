@@ -67,7 +67,7 @@ final class AdminTransfer
         if ($resource === Resource::Message || $resource === Resource::Sending) {
             $this->records->delete($resource, (int) $key);
         } else {
-            $this->directory->remove($resource, $key, $this->records);
+            $this->directory->remove($resource, $key);
         }
     }
 }

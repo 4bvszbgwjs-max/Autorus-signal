@@ -60,10 +60,6 @@ enum Resource: string
             $data['applicationFirebaseToken'] = '';
         }
         unset($data['attempts'], $data['claimedAt'], $data['retryAt'], $data['deliveryError']);
-        if ($this === self::EventLog) {
-            unset($data['level']);
-        }
-
         $jsonFields = match ($this) {
             self::Message => ['channels', 'tags', 'metadata'],
             self::Scenario => ['channelsFirstOf', 'channelsEveryOf'],

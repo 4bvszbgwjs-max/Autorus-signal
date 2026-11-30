@@ -87,14 +87,16 @@ final class Directory
         return $resource->query()->where($resource->key(), $key)->first() ?? abort(404);
     }
 
-    public function remove(Resource $resource, string $key, NotificationRecords $records): void
+    public function remove(Resource $resource, string $key): void
     {
-        DB::transaction(function () use ($resource, $key, $records): void {
+        DB::transaction(function () use ($resource, $key): void {
             abort_if($resource->key() === 'id' && filter_var($key, FILTER_VALIDATE_INT) === false, 404);
             $target = $resource->query()->where($resource->key(), $key);
             abort_if((clone $target)->lockForUpdate()->first() === null, 404);
             if ($resource === Resource::Channel) {
-                $records->deleteSendings(Resource::Sending->query()->where('channel', $key));
+                $target->update(['isDeleted' => true, 'updatedAt' => now()]);
+
+                return;
             }
             $target->delete();
         }, 3);
@@ -103,13 +105,25 @@ final class Directory
     private function write(Resource $resource, array $data, ?string $key): array
     {
         $current = null;
+        $previous = null;
         if ($resource === Resource::Scenario) {
-            // Serialize changes to default scenarios, including when the table is empty.
-            DB::statement('lock table scenarios in share row exclusive mode');
+            $previous = $key === null ? null : $this->find($resource, $key);
+            $nextType = array_key_exists('messageType', $data) ? $data['messageType'] : ($key === null ? 0 : $previous->messageType);
+            $groups = [(int) ($nextType ?? 3)];
+            if ($previous !== null) {
+                $groups[] = (int) ($previous->messageType ?? 3);
+            }
+            $groups = array_unique($groups);
+            sort($groups, SORT_NUMERIC);
+            // Each notification type has its own lock for changing the default scenario.
+            foreach ($groups as $group) {
+                DB::select('select pg_advisory_xact_lock(20260101, ?)', [$group]);
+            }
         }
         if ($key !== null) {
             abort_if($resource->key() === 'id' && filter_var($key, FILTER_VALIDATE_INT) === false, 404);
             $current = $resource->query()->where($resource->key(), $key)->lockForUpdate()->first() ?? abort(404);
+            abort_if($previous !== null && $previous->messageType !== $current->messageType, 409);
         }
 
         if ($resource === Resource::Scenario) {
@@ -124,7 +138,7 @@ final class Directory
             }
             $first = $this->activeChannels($data['channelsFirstOf']);
             $every = $this->activeChannels($data['channelsEveryOf']);
-            $labels = [0 => 'Сервисное', 1 => 'Заказы', 2 => 'Акции'];
+            $labels = config('homer_admin.message_types');
             $data['title'] = Str::limit(($labels[$type] ?? '').': ('.implode('/', $first).', '.implode(', ', $every).')', 150, '');
             $data['channelsFirstOf'] = json_encode($data['channelsFirstOf'], JSON_THROW_ON_ERROR);
             $data['channelsEveryOf'] = json_encode($data['channelsEveryOf'], JSON_THROW_ON_ERROR);
@@ -185,6 +199,7 @@ final class Directory
                 'name' => 'nullable|string|max:200',
                 'email' => 'nullable|string|max:200',
                 'applicationFirebaseToken' => 'nullable|string|max:200',
+                'telegramChatId' => ['nullable', 'string', 'max:100', 'regex:/\A(?:-?[1-9][0-9]*|@[A-Za-z0-9_]+)\z/'],
                 'isSubscribe' => 'nullable|boolean',
                 'isConfirmed' => 'nullable|boolean',
                 'isPhoneConfirmed' => 'nullable|boolean',
@@ -204,12 +219,12 @@ final class Directory
                     "$field.*" => 'required|array:channel,isActive,destinationField,contentField,destinationFieldPath,fieldsConditions',
                     "$field.*.channel" => 'required|string|exists:channels,code',
                     "$field.*.isActive" => 'required|boolean',
-                    "$field.*.destinationField" => 'nullable|in:phone,email,applicationFirebaseToken',
+                    "$field.*.destinationField" => 'nullable|in:phone,email,applicationFirebaseToken,telegramChatId',
                     "$field.*.contentField" => 'nullable|in:shortContent,content,htmlContent',
                     "$field.*.destinationFieldPath" => 'nullable|string|max:500',
                     "$field.*.fieldsConditions" => 'array:notNone,equalTrue,equalFalse',
                     "$field.*.fieldsConditions.*" => 'array|list',
-                    "$field.*.fieldsConditions.notNone.*" => 'in:phone,email,applicationFirebaseToken',
+                    "$field.*.fieldsConditions.notNone.*" => 'in:phone,email,applicationFirebaseToken,telegramChatId',
                     "$field.*.fieldsConditions.equalTrue.*" => 'in:isSubscribe,isConfirmed,isPhoneConfirmed',
                     "$field.*.fieldsConditions.equalFalse.*" => 'in:isSubscribe,isConfirmed,isPhoneConfirmed',
                 ];

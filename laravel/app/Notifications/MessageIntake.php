@@ -30,6 +30,8 @@ final class MessageIntake
         try {
             return DB::transaction(function () use ($validated): array {
                 $result = [];
+                $batch = [];
+                $columns = [];
                 $now = now();
                 foreach ($validated['messages'] as $message) {
                     $eventId = $message['eventId'] ?? '';
@@ -48,14 +50,16 @@ final class MessageIntake
                         'updatedAt' => $now,
                     ];
 
-                    $created = DB::selectOne(
-                        $this->insertSql(array_keys($row)),
-                        array_values($row),
-                        false,
-                    );
-                    if ($created !== null) {
-                        $result[] = Resource::Message->serialize($created);
+                    ksort($row);
+                    if ($batch !== [] && (array_keys($row) !== $columns || count($batch) === 250)) {
+                        array_push($result, ...$this->insertBatch($batch, $columns));
+                        $batch = [];
                     }
+                    $columns = array_keys($row);
+                    $batch[] = $row;
+                }
+                if ($batch !== []) {
+                    array_push($result, ...$this->insertBatch($batch, $columns));
                 }
 
                 return $result;
@@ -72,9 +76,9 @@ final class MessageIntake
             'uuid' => 'sometimes|required|uuid',
             'recipientId' => 'sometimes|required|string|max:200',
             'subject' => 'nullable|string|max:200',
-            'content' => 'nullable|string',
+            'content' => ['nullable', 'string', new MaxContentBytes],
             'shortContent' => 'nullable|string|max:200',
-            'htmlContent' => 'nullable|string',
+            'htmlContent' => ['nullable', 'string', new MaxContentBytes],
             'expire' => 'sometimes|required|date',
             'mustBeSend' => 'sometimes|required|date',
             'type' => 'nullable|integer|between:0,2',
@@ -97,12 +101,27 @@ final class MessageIntake
         }
     }
 
-    private function insertSql(array $columns): string
+    private function insertBatch(array $rows, array $columns): array
     {
         $grammar = DB::connection()->getQueryGrammar();
         $fields = $grammar->columnize($columns);
-        $bindings = implode(', ', array_fill(0, count($columns), '?'));
+        $tuple = '('.implode(', ', array_fill(0, count($columns), '?')).')';
+        $tuples = implode(', ', array_fill(0, count($rows), $tuple));
+        $bindings = array_merge(...array_map('array_values', $rows));
+        $inserted = collect(DB::select(
+            "insert into messages ($fields) values $tuples on conflict (\"eventId\") do nothing returning *",
+            $bindings,
+            false,
+        ))->keyBy('eventId');
 
-        return "insert into messages ($fields) values ($bindings) on conflict (\"eventId\") do nothing returning *";
+        $result = [];
+        foreach ($rows as $row) {
+            $created = $inserted->pull($row['eventId']);
+            if ($created !== null) {
+                $result[] = Resource::Message->serialize($created);
+            }
+        }
+
+        return $result;
     }
 }

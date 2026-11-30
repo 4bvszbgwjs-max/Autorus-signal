@@ -126,6 +126,18 @@ try {
             throw new RuntimeException('Saving the recipient form did not handle the email or hidden token correctly.');
         }
     }
+    $channel = 'admin-disable-fixture';
+    DB::table('channels')->insert([
+        'code' => $channel, 'name' => 'Synthetic channel', 'sender' => 'notices', 'config' => 'fixture',
+        'createdAt' => now(), 'updatedAt' => now(),
+    ]);
+    $form = Request::create('/admin/channel/remove/'.$channel, 'POST');
+    $form->setLaravelSession($admin->session());
+    $response = $guard->handle($form, fn (Request $request) => $controller->delete($request, $transfer, 'channel', $channel), 'write');
+    if ($response->getSession()->get('status') !== 'Канал отключён.'
+        || ! DB::table('channels')->where('code', $channel)->value('isDeleted')) {
+        throw new RuntimeException('Channel disabling did not report its actual result.');
+    }
 } finally {
     DB::rollBack();
 }

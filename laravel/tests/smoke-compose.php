@@ -110,9 +110,12 @@ try {
 
     $rabbit->publish($url, $recoveryExchange, '', ['eventId' => 'invalid-intake', 'status' => 8], 'invalid-intake');
     $rabbit->consume($intake, $url, $recoveryExchange, once: true);
+    $invalid = $channel->basic_get($recoveryExchange.'.invalid', true);
     if ($channel->basic_get($recoveryExchange, true) !== null
+        || $invalid?->get('message_id') !== 'invalid-intake'
+        || $invalid->get('application_headers')->getNativeData()['signal-intake-reason'] !== 'validation'
         || DB::table('messages')->where('eventId', 'invalid-intake')->exists()) {
-        throw new RuntimeException('The invalid intake was queued again or persisted.');
+        throw new RuntimeException('The invalid intake was not quarantined.');
     }
 
     $failures = 1;

@@ -139,10 +139,10 @@ final class AdminSpreadsheet
         return match ($resource) {
             Resource::Channel => ['id', 'code', 'name', 'sender', 'config'],
             Resource::Scenario => ['id', 'uuid', 'title', 'description', 'messageType', 'channelsFirstOf', 'channelsEveryOf', 'byDefault'],
-            Resource::Recipient => ['id', 'phone', 'name', 'email', 'applicationFirebaseToken', 'isSubscribe', 'isConfirmed', 'isPhoneConfirmed'],
+            Resource::Recipient => ['id', 'phone', 'name', 'email', 'applicationFirebaseToken', 'isSubscribe', 'isConfirmed', 'isPhoneConfirmed', 'telegramChatId'],
             Resource::Message => ['id', 'uuid', 'eventId', 'expire', 'mustBeSend', 'subject', 'recipientId', 'content', 'shortContent', 'htmlContent', 'status', 'type', 'channels', 'tags', 'metadata', 'scenario_id'],
             Resource::Sending => ['id', 'uuid', 'expire', 'mustBeSend', 'subject', 'content', 'destination', 'channel', 'status', 'message'],
-            Resource::EventLog => ['id', 'timestamp', 'event', 'initiator', 'tracing'],
+            Resource::EventLog => ['id', 'timestamp', 'event', 'initiator', 'tracing', 'level'],
         };
     }
 

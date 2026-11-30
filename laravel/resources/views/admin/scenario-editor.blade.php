@@ -33,6 +33,7 @@
                     <select data-rule-field="destinationField" aria-label="Поле получателя для адреса">
                         <option value="">По настройкам канала</option><option value="phone">Телефон</option>
                         <option value="email">Электронная почта</option><option value="applicationFirebaseToken">Токен Firebase</option>
+                        <option value="telegramChatId">Идентификатор чата Telegram</option>
                     </select>
                 </label>
                 <label>Путь к адресу в метаданных
@@ -43,7 +44,7 @@
                 <summary>Условия выбора</summary>
                 <div class="fields">
                     @foreach ([
-                        'notNone' => ['Требуется значение', ['phone' => 'Телефон', 'email' => 'Почта', 'applicationFirebaseToken' => 'Токен Firebase']],
+                        'notNone' => ['Требуется значение', ['phone' => 'Телефон', 'email' => 'Почта', 'applicationFirebaseToken' => 'Токен Firebase', 'telegramChatId' => 'Идентификатор чата Telegram']],
                         'equalTrue' => ['Признак «Да»', ['isSubscribe' => 'Подписан', 'isConfirmed' => 'Почта подтверждена', 'isPhoneConfirmed' => 'Телефон подтверждён']],
                         'equalFalse' => ['Признак «Нет»', ['isSubscribe' => 'Подписан', 'isConfirmed' => 'Почта подтверждена', 'isPhoneConfirmed' => 'Телефон подтверждён']],
                     ] as $condition => [$caption, $options])

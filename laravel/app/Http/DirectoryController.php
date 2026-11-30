@@ -3,7 +3,6 @@
 namespace App\Http;
 
 use App\Notifications\Directory;
-use App\Notifications\NotificationRecords;
 use App\Notifications\Resource;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -21,9 +20,9 @@ final class DirectoryController
         return $this->respond($directory->save(Resource::from($resource), $this->object($request), $key));
     }
 
-    public function delete(Directory $directory, NotificationRecords $records, string $resource, string $key): Response
+    public function delete(Directory $directory, string $resource, string $key): Response
     {
-        $directory->remove(Resource::from($resource), $key, $records);
+        $directory->remove(Resource::from($resource), $key);
 
         return response()->noContent();
     }

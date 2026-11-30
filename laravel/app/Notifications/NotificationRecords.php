@@ -34,7 +34,7 @@ final class NotificationRecords
                     $data['subject'] = '';
                 }
                 if ($data['isDeleted'] ?? false) {
-                    $this->lockIdleSendings(Resource::Sending->query()->where('message', $id));
+                    $this->lockIdleSendingsForMessages(Resource::Sending->query()->where('message', $id));
                 }
                 (clone $query)->update([...$data, 'updatedAt' => now()]);
 
@@ -54,7 +54,7 @@ final class NotificationRecords
             'expire' => 'sometimes|required|date',
             'mustBeSend' => 'sometimes|required|date',
             'subject' => 'string|max:200',
-            'content' => "$required|string",
+            'content' => [...explode('|', $required), 'string', new MaxContentBytes],
             'destination' => 'string|max:200',
             'channel' => "$required|string|max:50|exists:channels,code",
             'message' => 'nullable|integer|exists:messages,id',
@@ -119,7 +119,7 @@ final class NotificationRecords
 
         DB::transaction(function () use ($query, $id): void {
             abort_if((clone $query)->lockForUpdate()->first() === null, 404);
-            $this->lockIdleSendings(Resource::Sending->query()->where('message', $id));
+            $this->lockIdleSendingsForMessages(Resource::Sending->query()->where('message', $id));
             $query->delete();
         }, 3);
     }
@@ -147,6 +147,15 @@ final class NotificationRecords
         abort_if($sendings->contains(fn (object $sending) => $sending->claimedAt !== null), 409);
 
         return $sendings;
+    }
+
+    public function lockIdleSendingsForMessages(Builder $query): void
+    {
+        $locked = (clone $query)->select('claimedAt')->orderBy('id')->lockForUpdate();
+        // Aggregate above the lock so all matching sendings are locked without materializing them in PHP.
+        $claimed = DB::query()->fromSub($locked, 'locked_sendings')
+            ->selectRaw('count(*) filter (where "claimedAt" is not null) as claimed')->first()->claimed;
+        abort_if($claimed > 0, 409);
     }
 
     private function lockMessages(array $ids, ?int $requiredId = null): Collection

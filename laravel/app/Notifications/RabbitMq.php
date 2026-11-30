@@ -32,6 +32,8 @@ final class RabbitMq
             $channel->queue_bind($exchange, $exchange, '');
             $failedQueue = $exchange.'.failed';
             $channel->queue_declare($failedQueue, false, true, false, false);
+            $invalidQueue = $exchange.'.invalid';
+            $channel->queue_declare($invalidQueue, false, true, false, false);
             $retryQueues = [];
             foreach (self::RETRY_DELAYS as $delay) {
                 $retryQueue = $exchange.'.retry.'.$delay.'s';
@@ -46,8 +48,8 @@ final class RabbitMq
                 $retryQueues[] = $retryQueue;
             }
             $channel->basic_qos(0, 10, false);
-            $channel->basic_consume($exchange, '', false, false, false, false, function (AMQPMessage $message) use ($intake, $connection, $retryQueues, $failedQueue, $once): void {
-                $this->process($intake, $connection, $retryQueues, $failedQueue, $message);
+            $channel->basic_consume($exchange, '', false, false, false, false, function (AMQPMessage $message) use ($intake, $connection, $retryQueues, $failedQueue, $invalidQueue, $once): void {
+                $this->process($intake, $connection, $retryQueues, $failedQueue, $invalidQueue, $message);
                 if ($once) {
                     $message->getChannel()->basic_cancel($message->getConsumerTag());
                 }
@@ -67,14 +69,12 @@ final class RabbitMq
         }
     }
 
-    private function process(MessageIntake $intake, AbstractConnection $connection, array $retryQueues, string $failedQueue, AMQPMessage $message): void
+    private function process(MessageIntake $intake, AbstractConnection $connection, array $retryQueues, string $failedQueue, string $invalidQueue, AMQPMessage $message): void
     {
         try {
             $intake->create(array_map('get_object_vars', JsonPayload::objects($message->getBody())));
         } catch (ValidationException) {
-            $message->reject(false);
-
-            return;
+            $this->forwardIntake($connection, $invalidQueue, $message, ['signal-intake-reason' => 'validation']);
         } catch (Throwable $error) {
             $headers = $message->has('application_headers') ? $message->get('application_headers')->getNativeData() : [];
             $previous = $headers[self::ATTEMPTS_HEADER] ?? 0;
@@ -92,22 +92,27 @@ final class RabbitMq
                 ]);
                 $queue = $failedQueue;
             }
-            $properties = array_intersect_key($message->get_properties(), array_flip([
-                'content_type', 'content_encoding', 'message_id', 'correlation_id',
-            ]));
-            try {
-                $this->publishConfirmed($connection, '', $queue, new AMQPMessage($message->getBody(), $properties + [
-                    'delivery_mode' => AMQPMessage::DELIVERY_MODE_PERSISTENT,
-                    'application_headers' => new AMQPTable([self::ATTEMPTS_HEADER => $previous + 1]),
-                ]));
-            } catch (AMQPTimeoutException) {
-                // Only the consumer's idle wait may time out without closing the connection.
-                throw new DeliveryFailure('broker_not_confirmed', uncertain: true);
-            }
+            $this->forwardIntake($connection, $queue, $message, [self::ATTEMPTS_HEADER => $previous + 1]);
         }
 
         // A failed publish leaves the original unacknowledged for redelivery.
         $message->ack();
+    }
+
+    private function forwardIntake(AbstractConnection $connection, string $queue, AMQPMessage $message, array $headers): void
+    {
+        $properties = array_intersect_key($message->get_properties(), array_flip([
+            'content_type', 'content_encoding', 'message_id', 'correlation_id',
+        ]));
+        try {
+            $this->publishConfirmed($connection, '', $queue, new AMQPMessage($message->getBody(), $properties + [
+                'delivery_mode' => AMQPMessage::DELIVERY_MODE_PERSISTENT,
+                'application_headers' => new AMQPTable($headers),
+            ]));
+        } catch (AMQPTimeoutException) {
+            // A publish timeout must close the consumer connection and leave the original unacknowledged.
+            throw new DeliveryFailure('broker_not_confirmed', uncertain: true);
+        }
     }
 
     public function publish(string $url, string $exchange, string $routingKey, array $payload, string $id): void
@@ -196,5 +201,7 @@ final class RabbitMq
                 }
             }
         }
+
+        throw new DeliveryFailure('amqp_provider_dns_unavailable', retry: true);
     }
 }

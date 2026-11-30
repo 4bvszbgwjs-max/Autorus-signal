@@ -3,6 +3,7 @@
 namespace App\Http;
 
 use App\Notifications\Resource;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Symfony\Component\HttpFoundation\Response;
@@ -11,8 +12,12 @@ final class MetricsController
 {
     private const STATUSES = ['NEW', 'READY', 'QUEUED', 'SENT', 'UNSENT', 'UNDELIVERED', 'EXPIRED', 'DELIVERED', 'ARCHIVED'];
 
-    public function __invoke(): Response
+    public function __invoke(Request $request): Response
     {
+        $token = config('homer.metrics_token');
+        abort_if(is_string($token) && $token !== '' && ! hash_equals($token, (string) $request->bearerToken()),
+            401, 'Authentication required.', ['WWW-Authenticate' => 'Bearer']);
+
         $seconds = config('homer.metrics_cache_seconds');
         $body = $seconds > 0
             ? Cache::remember('homer:metrics:v1', $seconds, $this->collectMetrics(...))
