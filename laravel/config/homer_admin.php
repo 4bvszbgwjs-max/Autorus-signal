@@ -9,6 +9,7 @@ return [
             'phone' => ['Телефон', 'text'], 'name' => ['Имя', 'text'], 'email' => ['Электронная почта', 'text'],
             'telegramChatId' => ['Идентификатор чата Telegram', 'text'],
             'applicationFirebaseToken' => ['Токен Firebase', 'secret'], 'isSubscribe' => ['Подписан', 'bool'],
+            'quietHours' => ['Тихие часы и часовой пояс (JSON)', 'json'],
             'isConfirmed' => ['Почта подтверждена', 'bool'], 'isPhoneConfirmed' => ['Телефон подтверждён', 'bool'],
         ]],
         'channel' => ['title' => 'Каналы', 'columns' => ['code', 'name', 'sender', 'isDeleted'], 'fields' => [

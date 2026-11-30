@@ -13,8 +13,6 @@ use Illuminate\Validation\ValidationException;
 
 final class Directory
 {
-    public const SENDERS = ['notices', 'builtinEmail', 'smsIdgtl', 'emailRetailRocket', 'pushFirebase', 'telegram'];
-
     public function save(Resource $resource, array $input, ?string $key = null): array
     {
         $data = $this->validate($resource, $input, $key === null);
@@ -190,7 +188,7 @@ final class Directory
         $rules = ['isDeleted' => 'boolean', ...match ($resource) {
             Resource::Channel => [
                 'name' => "$required|string|max:200",
-                'sender' => [...explode('|', $required), Rule::in(self::SENDERS)],
+                'sender' => [...explode('|', $required), Rule::enum(ProviderKind::class)],
                 'config' => 'nullable|array',
                 ...($creating ? ['code' => 'required|alpha_dash:ascii|max:50'] : []),
             ],
@@ -201,6 +199,10 @@ final class Directory
                 'applicationFirebaseToken' => 'nullable|string|max:200',
                 'telegramChatId' => ['nullable', 'string', 'max:100', 'regex:/\A(?:-?[1-9][0-9]*|@[A-Za-z0-9_]+)\z/'],
                 'isSubscribe' => 'nullable|boolean',
+                'quietHours' => 'nullable|array:timezone,start,end|required_array_keys:timezone,start,end',
+                'quietHours.timezone' => 'required_with:quietHours|timezone',
+                'quietHours.start' => 'required_with:quietHours|date_format:H:i|different:quietHours.end',
+                'quietHours.end' => 'required_with:quietHours|date_format:H:i',
                 'isConfirmed' => 'nullable|boolean',
                 'isPhoneConfirmed' => 'nullable|boolean',
             ],
@@ -238,6 +240,10 @@ final class Directory
         }
         if ($resource === Resource::Recipient && ($data['applicationFirebaseToken'] ?? null) === '') {
             unset($data['applicationFirebaseToken']);
+        }
+
+        if ($resource === Resource::Recipient && isset($data['quietHours'])) {
+            $data['quietHours'] = json_encode($data['quietHours'], JSON_THROW_ON_ERROR);
         }
 
         return $data;

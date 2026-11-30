@@ -644,7 +644,7 @@ $cases = [
         (clone $ready)->update(['mustBeSend' => now()->subMinutes(10), 'createdAt' => now()->subMinutes(10), 'retryAt' => now()->addHour()]);
         $previousCacheSeconds = config('homer.metrics_cache_seconds');
         config(['homer.metrics_cache_seconds' => 10]);
-        Cache::forget('homer:metrics:v2');
+        Cache::forget('homer:metrics:v3');
         $response = $kernel->handle(Request::create('/metrics'));
         $body = $response->getContent();
         foreach ([
@@ -674,7 +674,7 @@ $cases = [
             }
         } finally {
             config(['homer.metrics_cache_seconds' => $previousCacheSeconds]);
-            Cache::forget('homer:metrics:v2');
+            Cache::forget('homer:metrics:v3');
         }
     },
     'single message deletion cancels pending children and preserves delivery history' => function () use ($app, $request, $createChannel): void {
@@ -709,11 +709,91 @@ $cases = [
         $disabled = $request('POST', 'sending', array_replace($payload, ['channel' => $disabledChannel]), 201)['data'];
         $request('DELETE', 'channel/'.$disabledChannel, [], 204);
         $delivery = $app->make(App\Notifications\DeliverSendings::class);
-        $counts = ['claimed' => 2, 'skipped' => 1, 'sent' => 0, 'retried' => 0, 'failed' => 1, 'unsettled' => 0];
+        $counts = ['claimed' => 2, 'skipped' => 1, 'sent' => 0, 'retried' => 0, 'deferred' => 0, 'failed' => 1, 'unsettled' => 0];
         if ($delivery->batchWithResults(10) !== $counts || DB::table('sendings')->where('id', $standalone['id'])->value('attempts') !== 1
             || DB::table('sendings')->where('id', $disabled['id'])->value('deliveryError') !== 'channel_disabled'
             || DB::table('sendings')->whereIn('id', $pending)->where('attempts', '<>', 0)->exists()) {
             throw new RuntimeException('The worker claimed a cancelled delivery or skipped a standalone sending.');
+        }
+    },
+    'marketing unsubscribe blocks new and queued promotions' => function () use ($app, $kernel, $request, $createChannel): void {
+        $channel = $createChannel();
+        $phone = 'fixture-marketing-phone';
+        $person = $request('POST', 'recipient', ['phone' => $phone, 'isSubscribe' => true], 201)['data'];
+        $payload = ['recipientId' => $phone, 'channels' => [$channel], 'type' => 2];
+        $queued = $request('POST', 'message', $payload + ['eventId' => 'promotion-queued'], 200)['data'][0];
+        $prepare = $app->make(PrepareSendings::class);
+        $prepare->batch(10);
+
+        $link = \Illuminate\Support\Facades\URL::temporarySignedRoute('preferences.unsubscribe', now()->addDay(), ['recipient' => $person['id']]);
+        $status = fn (string $url, string $method) => $kernel->handle(Request::create($url, $method))->getStatusCode();
+        if ($status($link.'&altered=1', 'POST') !== 403 || $status($link, 'GET') !== 200
+            || DB::table('recipients')->where('id', $person['id'])->value('isSubscribe') !== true
+            || $status($link, 'POST') !== 200) {
+            throw new RuntimeException('Unsubscribe did not enforce signed POST confirmation.');
+        }
+        $new = $request('POST', 'message', $payload + ['eventId' => 'promotion-new'], 200)['data'][0];
+        $service = $request('POST', 'message', array_replace($payload, ['type' => 0]), 200)['data'][0];
+        $prepare->batch(10);
+        if (DB::table('sendings')->where('message', $new['id'])->exists()
+            || ! DB::table('sendings')->where('message', $service['id'])->exists()) {
+            throw new RuntimeException('The opt-out affected service notifications or left new marketing in the queue.');
+        }
+        $app->make(App\Notifications\DeliverSendings::class)->batch(3);
+        if (DB::table('sendings')->where('message', $queued['id'])->value('deliveryError') !== 'recipient_unsubscribed') {
+            throw new RuntimeException('Marketing already queued before opt-out was not cancelled.');
+        }
+    },
+    'quiet hours defer the sending without exhausting retries' => function () use ($app, $request, $createChannel): void {
+        $quiet = ['timezone' => 'Europe/Moscow', 'start' => '22:00', 'end' => '08:00'];
+        $channel = $createChannel();
+        $recipient = $request('POST', 'recipient', ['phone' => 'quiet-fixture', 'quietHours' => $quiet], 201)['data'];
+        ksort($quiet);
+        $actual = $recipient['quietHours'];
+        ksort($actual);
+        if ($actual !== $quiet) {
+            throw new RuntimeException('Quiet hours did not round trip.');
+        }
+        $request('PATCH', 'recipient/'.$recipient['id'], ['quietHours' => (object) []], 400);
+        Carbon::setTestNow(Carbon::parse('2026-11-30T21:30:00Z'));
+        try {
+            $message = $request('POST', 'message', ['recipientId' => 'quiet-fixture', 'channels' => [$channel]], 200)['data'][0];
+            $app->make(PrepareSendings::class)->batch(10);
+            $delivery = $app->make(App\Notifications\DeliverSendings::class);
+            $counts = $delivery->batchWithResults(10);
+            $sending = DB::table('sendings')->where('message', $message['id']);
+            $row = (clone $sending)->first();
+            if ($counts['deferred'] !== 1 || $row->attempts !== 0 || $row->status !== 1
+                || ! Carbon::parse($row->retryAt)->equalTo(Carbon::parse('2026-12-01T05:00:00Z'))) {
+                throw new RuntimeException('The worker did not use the end of quiet hours in the recipient timezone.');
+            }
+            if ($delivery->batch(10) !== 0) {
+                throw new RuntimeException('A deferred sending was claimed too early.');
+            }
+            $request('PATCH', 'recipient/'.$recipient['id'], ['quietHours' => null], 200);
+            $next = $request('POST', 'message', ['recipientId' => 'quiet-fixture', 'channels' => [$channel]], 200)['data'][0];
+            $app->make(PrepareSendings::class)->batch(10);
+            if ($delivery->batchWithResults(10)['deferred'] !== 0 || ! DB::table('sendings')->where('message', $next['id'])->where('attempts', 1)->exists()) {
+                throw new RuntimeException('Disabling quiet hours did not restore immediate delivery.');
+            }
+        } finally {
+            Carbon::setTestNow();
+        }
+    },
+    'templates render fixed revisions and escape HTML variables' => function () use ($app, $request): void {
+        $templates = $app->make(App\Notifications\NotificationTemplates::class);
+        $first = $templates->publish(['code' => 'order', 'locale' => 'RU', 'subject' => 'Привет, {{name}}', 'htmlContent' => '<p>{{name}}</p>']);
+        $second = $templates->publish(['code' => 'order', 'locale' => 'ru', 'subject' => 'Заказ {{order}}']);
+        $english = $templates->publish(['code' => 'order', 'locale' => 'en', 'subject' => 'Order {{order}}']);
+        $old = $request('POST', 'message', ['templateCode' => 'order', 'templateVersion' => 1, 'metadata' => ['name' => '<Лена>']], 200)['data'][0];
+        $new = $request('POST', 'message', ['templateCode' => 'order', 'metadata' => ['order' => 42]], 200)['data'][0];
+        $localized = $request('POST', 'message', ['templateCode' => 'order', 'templateLocale' => 'EN', 'metadata' => ['order' => 42]], 200)['data'][0];
+        $request('POST', 'message', ['templateCode' => 'order'], 400);
+        $request('POST', 'message', ['templateLocale' => 'en'], 400);
+        if ([$first, $second, $english, $old['templateVersion'], $new['templateVersion'], $localized['templateLocale']] !== [1, 2, 1, 1, 2, 'en']
+            || $old['subject'] !== 'Привет, <Лена>' || $old['htmlContent'] !== '<p>&lt;Лена&gt;</p>'
+            || $new['subject'] !== 'Заказ 42' || $localized['subject'] !== 'Order 42') {
+            throw new RuntimeException('Template revision, locale or rendered content was incorrect.');
         }
     },
     'worker cancellation and stale claims' => function () use ($app, $request, $createChannel): void {

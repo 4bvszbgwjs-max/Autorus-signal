@@ -27,8 +27,8 @@ final class AdminController
 
     public function authenticate(Request $request, AdminAccounts $accounts)
     {
-        $credentials = $request->validate(['login' => 'nullable|string|max:64', 'password' => 'required|string|max:1024']);
-        if (! $accounts->authenticate($request, $credentials['login'] ?? null, $credentials['password'])) {
+        $credentials = $request->validate(['login' => 'nullable|string|max:64', 'password' => 'required|string|max:1024', 'code' => 'nullable|digits:6']);
+        if (! $accounts->authenticate($request, $credentials['login'] ?? null, $credentials['password'], $credentials['code'] ?? null)) {
             AdminAccounts::audit('anonymous', 'login_failed', 'account');
 
             return back()->withErrors(['password' => 'Неверные данные для входа.']);

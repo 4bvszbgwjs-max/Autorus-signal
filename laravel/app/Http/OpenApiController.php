@@ -2,6 +2,7 @@
 
 namespace App\Http;
 
+use App\Notifications\ProviderKind;
 use Illuminate\Http\JsonResponse;
 
 final class OpenApiController
@@ -124,6 +125,12 @@ final class OpenApiController
             'security' => [['bearerAuth' => []]],
             'paths' => $paths,
             'components' => [
+                'x-channel-providers' => array_map(static fn (ProviderKind $provider): array => [
+                    'code' => $provider->value,
+                    'name' => $provider->label(),
+                    'destinationField' => $provider->destinationField(),
+                    'configFields' => $provider->configFields(),
+                ], ProviderKind::cases()),
                 'securitySchemes' => [
                     'bearerAuth' => ['type' => 'http', 'scheme' => 'bearer'],
                     'callbackBearerAuth' => ['type' => 'http', 'scheme' => 'bearer', 'description' => 'Dedicated provider callback token.'],
@@ -161,9 +168,14 @@ final class OpenApiController
             'channel' => ['config' => [...$object, 'nullable' => true, 'description' => 'Read responses return an empty object. On update use null to clear stored settings.']],
             'recipient' => [
                 'applicationFirebaseToken' => [...$text, 'nullable' => true, 'description' => 'Read responses return an empty string. On update use null to clear the stored token.'],
+                'quietHours' => ['type' => 'object', 'nullable' => true, 'required' => ['timezone', 'start', 'end'],
+                    'properties' => ['timezone' => $text, 'start' => $text, 'end' => $text]],
                 'telegramChatId' => [...$text, 'nullable' => true, 'description' => 'Telegram chat ID as a string or an @username supported by the Bot API.'],
             ],
             'message' => [
+                'templateCode' => [...$text, 'description' => 'Template code for rendering during intake.'],
+                'templateLocale' => [...$text, 'default' => 'ru'],
+                'templateVersion' => ['type' => 'integer', 'minimum' => 1, 'description' => 'Omit to use the latest version for the chosen locale.'],
                 'recipientId' => [...$text, 'description' => 'Optional when the delivery address is resolved from metadata.'],
                 'eventId' => $text,
                 'content' => [...$text, 'nullable' => true, 'description' => 'Maximum 256 KiB in UTF-8.'],

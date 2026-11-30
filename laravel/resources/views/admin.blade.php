@@ -11,6 +11,7 @@
     <title>{{ $resource ? config('homer_admin.resources.'.$resource->value.'.title').' · ' : (isset($panelTitle) ? $panelTitle.' · ' : '') }}{{ config('homer_admin.brand') }}</title>
     <link rel="icon" href="data:,">
     <link rel="stylesheet" href="{{ asset('admin.css') }}">
+    <script src="{{ asset('admin.js') }}" defer></script>
     @if ($resource === App\Notifications\Resource::Scenario && $canEdit)<script src="{{ asset('admin-scenario.js') }}" defer></script>@endif
 </head>
 <body class="{{ $workspace ? 'workspace' : 'login' }}">
@@ -18,7 +19,9 @@
     $sections = config('homer_admin.resources');
     $statuses = config('homer_admin.statuses');
     $types = config('homer_admin.message_types');
-    $providers = ['notices'=>'Notices', 'builtinEmail'=>'SMTP', 'smsIdgtl'=>'IDGTL', 'emailRetailRocket'=>'Retail Rocket', 'pushFirebase'=>'Firebase', 'telegram'=>'Telegram'];
+    $providers = collect(App\Notifications\ProviderKind::cases())->mapWithKeys(
+        fn ($provider) => [$provider->value => $provider->label()]
+    )->all();
     $display = fn ($field, $value) => match ($field) {
         'status' => $statuses[$value] ?? '—',
         'type', 'messageType' => $types[$value] ?? '—',
@@ -46,8 +49,10 @@
             @foreach ($sections as $id => $section)
                 <a href="{{ route('admin.directory', ['resource'=>$id]) }}" @if($id === $resource?->value) aria-current="page" @endif>{{ $section['title'] }}</a>
             @endforeach
+            <a href="{{ route('admin.templates') }}" @if(($panel ?? '') === 'templates') aria-current="page" @endif>Шаблоны</a>
             <a href="{{ route('admin.queue') }}" @if(($panel ?? '') === 'queue') aria-current="page" @endif>Очередь доставки</a>
             @if ($admin->role === 'admin')
+                <a href="{{ route('admin.dead-letters') }}" @if(($panel ?? '') === 'dead-letters') aria-current="page" @endif>Очереди ошибок</a>
                 <a href="{{ route('admin.accounts') }}" @if(in_array($panel ?? '', ['accounts','account-form'], true)) aria-current="page" @endif>Учётные записи</a>
                 <a href="{{ route('admin.audit') }}" @if(($panel ?? '') === 'audit') aria-current="page" @endif>Журнал действий</a>
             @endif
@@ -79,6 +84,10 @@
                 @endif
                 <label for="password">Пароль</label>
                 <input type="password" name="password" id="password" autocomplete="current-password" required @if(!($requiresLogin ?? false)) autofocus @endif>
+                @if ($requiresLogin ?? false)
+                    <label for="code">Код из приложения-аутентификатора</label>
+                    <input type="text" name="code" id="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" @required(config('homer.admin_require_mfa'))>
+                @endif
                 <button class="button primary" type="submit">Войти</button>
             </form>
         </section>
@@ -228,7 +237,10 @@
                         <button class="button primary" type="submit">Сохранить</button>
                     </form>
                     @if ($key !== null)
-                        <form class="delete" method="post" action="{{ route('admin.delete', [...$params, 'key'=>$key]) }}" onsubmit="return confirm('{{ $resource === App\Notifications\Resource::Channel ? 'Отключить канал? История отправок сохранится. Отправки в обработке могут завершиться.' : 'Удалить запись?' }}')">
+                        @if ($resource === App\Notifications\Resource::Recipient)
+                            <p><a rel="noreferrer" href="{{ URL::temporarySignedRoute('preferences.unsubscribe', now()->addDays(30), ['recipient' => $key]) }}">Ссылка для отказа от рекламных уведомлений</a></p>
+                        @endif
+                        <form class="delete" method="post" action="{{ route('admin.delete', [...$params, 'key'=>$key]) }}" data-confirm="{{ $resource === App\Notifications\Resource::Channel ? 'Отключить канал? История отправок сохранится. Отправки в обработке могут завершиться.' : 'Удалить запись?' }}">
                             @csrf
                             <button class="button danger" type="submit">{{ $resource === App\Notifications\Resource::Channel ? 'Отключить канал' : 'Удалить' }}</button>
                         </form>

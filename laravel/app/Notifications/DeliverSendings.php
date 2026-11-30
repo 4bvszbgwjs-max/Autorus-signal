@@ -23,10 +23,10 @@ final class DeliverSendings
         return $this->batchWithResults($limit, $shouldStop)['claimed'];
     }
 
-    /** @return array{claimed: int, skipped: int, sent: int, retried: int, failed: int, unsettled: int} */
+    /** @return array{claimed: int, skipped: int, sent: int, retried: int, deferred: int, failed: int, unsettled: int} */
     public function batchWithResults(int $limit, ?callable $shouldStop = null): array
     {
-        $counts = ['claimed' => 0, 'skipped' => 0, 'sent' => 0, 'retried' => 0, 'failed' => 0, 'unsettled' => 0];
+        $counts = ['claimed' => 0, 'skipped' => 0, 'sent' => 0, 'retried' => 0, 'deferred' => 0, 'failed' => 0, 'unsettled' => 0];
         $this->finishStale($limit);
         while ($counts['claimed'] < $limit && ($shouldStop === null || ! $shouldStop())) {
             $sending = $this->claim();
@@ -41,7 +41,7 @@ final class DeliverSendings
         return $counts;
     }
 
-    /** @return array{0: 'skipped'|'sent'|'retried'|'failed', 1: array} */
+    /** @return array{0: 'skipped'|'sent'|'retried'|'deferred'|'failed', 1: array} */
     private function dispatch(object $sending): array
     {
         $channel = Resource::Channel->query()->where('code', $sending->channel)->where('isDeleted', false)->first();
@@ -57,6 +57,24 @@ final class DeliverSendings
         $message = Resource::Message->query()->where('id', $sending->message)->first();
         if ($message?->isDeleted) {
             return ['skipped', ['status' => NotificationStatus::UNSENT->value, 'deliveryError' => 'message_deleted']];
+        }
+        $recipient = $message !== null && $message->recipientId !== ''
+            ? Resource::Recipient->query()->where('phone', $message->recipientId)->first(['isSubscribe', 'quietHours'])
+            : null;
+        if ($message?->type === 2 && $recipient?->isSubscribe === false) {
+            return ['skipped', ['status' => NotificationStatus::UNSENT->value, 'deliveryError' => 'recipient_unsubscribed']];
+        }
+
+        $allowedAt = QuietHours::nextAllowed($recipient?->quietHours, now());
+        if ($allowedAt !== null) {
+            $pastExpiry = $allowedAt->greaterThanOrEqualTo($sending->expire);
+
+            return [$pastExpiry ? 'skipped' : 'deferred', [
+                'status' => $pastExpiry ? NotificationStatus::EXPIRED->value : NotificationStatus::READY->value,
+                'retryAt' => $pastExpiry ? null : $allowedAt->toIso8601String(),
+                'attempts' => DB::raw('greatest(attempts - 1, 0)'),
+                'deliveryError' => $pastExpiry ? 'quiet_hours_exceeds_expiry' : null,
+            ]];
         }
 
         try {
@@ -127,7 +145,7 @@ final class DeliverSendings
             $parentId = $sending->message === null
                 ? null
                 : Resource::Message->query()->where('id', $sending->message)->lockForUpdate()->value('id');
-            $expired = $changes['status'] === 6;
+            $expired = $stale && $changes['status'] === NotificationStatus::EXPIRED->value;
             $query = Resource::Sending->query()->where('id', $sending->id)->where('attempts', $sending->attempts)
                 ->where('message', $sending->message)->where('isDeleted', false)
                 ->whereIn('status', $expired ? [0, 1] : [2]);

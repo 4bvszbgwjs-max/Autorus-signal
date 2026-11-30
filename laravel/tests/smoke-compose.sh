@@ -11,6 +11,7 @@ unset HOMER_CALLBACK_API_TOKEN HOMER_PROVIDER_SMTP_RELAYS HOMER_PROVIDER_AMQP_BR
 unset HOMER_PROVIDER_AMQP_ALLOW_INTAKE_BROKER HOMER_METRICS_CACHE_SECONDS HOMER_METRICS_TOKEN
 unset DB_HOST DB_PORT DB_SSLMODE DB_SSLROOTCERT SESSION_DRIVER CACHE_STORE HOMER_API_RATE_LIMIT HOMER_CALLBACK_RATE_LIMIT
 unset HOMER_UNAUTHENTICATED_RATE_LIMIT HOMER_TRUSTED_PROXIES HOMER_API_TOKEN_RATE_LIMIT HOMER_CALLBACK_TOKEN_RATE_LIMIT
+unset HOMER_ADMIN_REQUIRE_MFA
 unset HOMER_READINESS_WORKERS HOMER_WORKER_HEARTBEAT_TIMEOUT HOMER_EVENTLOG_RETENTION_DAYS HOMER_ADMIN_AUDIT_RETENTION_DAYS SESSION_COOKIE HOMER_ADMIN_ALLOWED_NETWORKS
 env_file="$(mktemp)"
 host_fixtures="$(mktemp)"
@@ -84,6 +85,21 @@ done
 "${compose[@]}" exec -T web php < tests/smoke-compose.php
 "${compose[@]}" exec -T web curl -fsS --max-time 10 http://127.0.0.1:8000/ready/workers
 
+# A broker restart must recover the existing consumer process.
+consumer_id=$("${compose[@]}" ps -q consumer)
+restart_count=$(docker inspect -f '{{.RestartCount}}' "$consumer_id")
+"${compose[@]}" restart rabbitmq
+for attempt in {1..30}; do
+    if "${compose[@]}" exec -T rabbitmq rabbitmqctl -q list_consumers 2>/dev/null | grep '^homer\.message[[:space:]]' >/dev/null; then
+        break
+    fi
+    sleep 1
+done
+"${compose[@]}" exec -T rabbitmq rabbitmqctl -q list_consumers | grep '^homer\.message[[:space:]]' >/dev/null
+test "$(docker inspect -f '{{.RestartCount}}' "$consumer_id")" = "$restart_count"
+docker logs "$consumer_id" 2>&1 | grep 'consumer reconnect scheduled' >/dev/null
+printf 'The RabbitMQ consumer recovered in the same process after a broker restart.\n'
+
 # This stack has its own database. Stopping it must affect readiness, not liveness.
 "${compose[@]}" stop postgres
 ready_status=$("${compose[@]}" exec -T web curl -sS --max-time 10 -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/ready)
@@ -95,5 +111,5 @@ printf 'Readiness returns 503 during a database outage and recovers after restar
 
 # Verify rollback and re-application of the release migrations on disposable data.
 "${compose[@]}" stop consumer scheduler delivery
-"${compose[@]}" exec -T web php artisan migrate:rollback --step=6 --force --no-interaction
+"${compose[@]}" exec -T web php artisan migrate:rollback --step=10 --force --no-interaction
 "${compose[@]}" exec -T web php artisan migrate --force --no-interaction

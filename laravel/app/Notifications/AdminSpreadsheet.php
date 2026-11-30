@@ -25,7 +25,7 @@ final class AdminSpreadsheet
 
     private const XLSX_MAX_CELL_LENGTH = 32_767;
 
-    private const JSON_FIELDS = ['config', 'channelsFirstOf', 'channelsEveryOf', 'channels', 'tags', 'metadata'];
+    private const JSON_FIELDS = ['config', 'channelsFirstOf', 'channelsEveryOf', 'channels', 'tags', 'metadata', 'quietHours'];
 
     private const BOOL_FIELDS = ['isDeleted', 'isConfirmed', 'isPhoneConfirmed', 'isSubscribe', 'byDefault'];
 
@@ -139,8 +139,8 @@ final class AdminSpreadsheet
         return match ($resource) {
             Resource::Channel => ['id', 'code', 'name', 'sender', 'config'],
             Resource::Scenario => ['id', 'uuid', 'title', 'description', 'messageType', 'channelsFirstOf', 'channelsEveryOf', 'byDefault'],
-            Resource::Recipient => ['id', 'phone', 'name', 'email', 'applicationFirebaseToken', 'isSubscribe', 'isConfirmed', 'isPhoneConfirmed', 'telegramChatId'],
-            Resource::Message => ['id', 'uuid', 'eventId', 'expire', 'mustBeSend', 'subject', 'recipientId', 'content', 'shortContent', 'htmlContent', 'status', 'type', 'channels', 'tags', 'metadata', 'scenario_id'],
+            Resource::Recipient => ['id', 'phone', 'name', 'email', 'applicationFirebaseToken', 'isSubscribe', 'isConfirmed', 'isPhoneConfirmed', 'telegramChatId', 'quietHours'],
+            Resource::Message => ['id', 'uuid', 'eventId', 'expire', 'mustBeSend', 'subject', 'recipientId', 'content', 'shortContent', 'htmlContent', 'status', 'type', 'channels', 'tags', 'metadata', 'scenario_id', 'templateCode', 'templateLocale', 'templateVersion'],
             Resource::Sending => ['id', 'uuid', 'expire', 'mustBeSend', 'subject', 'content', 'destination', 'channel', 'status', 'message'],
             Resource::EventLog => ['id', 'timestamp', 'event', 'initiator', 'tracing', 'level'],
         };

@@ -11,6 +11,7 @@ use Illuminate\Validation\ValidationException;
 
 final class MessageIntake
 {
+    public function __construct(private readonly NotificationTemplates $templates) {}
     public function create(array $messages, bool $allowStatus = false): array
     {
         foreach ($messages as $index => $message) {
@@ -18,7 +19,11 @@ final class MessageIntake
         }
 
         $rules = ['messages' => 'array|max:1000', 'messages.*' => 'required|array'];
-        $fields = self::rules();
+        $fields = self::rules() + [
+            'templateCode' => 'required_with:messages.*.templateLocale,messages.*.templateVersion|string|alpha_dash:ascii|max:64',
+            'templateLocale' => ['string', 'max:35', NotificationTemplates::LOCALE],
+            'templateVersion' => 'integer|min:1|max:2147483647',
+        ];
         if (! $allowStatus) {
             $fields['status'] = 'missing';
         }
@@ -33,7 +38,16 @@ final class MessageIntake
                 $batch = [];
                 $columns = [];
                 $now = now();
+                $templates = [];
                 foreach ($validated['messages'] as $message) {
+                    if (isset($message['templateCode'])) {
+                        $code = $message['templateCode'];
+                        $locale = strtolower($message['templateLocale'] ?? 'ru');
+                        $version = isset($message['templateVersion']) ? (int) $message['templateVersion'] : null;
+                        $cacheKey = $code.':'.$locale.':'.$version;
+                        $template = $templates[$cacheKey] ??= $this->templates->find($code, $locale, $version);
+                        $message = array_replace($message, $this->templates->render($template, (array) ($message['metadata'] ?? []), $message));
+                    }
                     $eventId = $message['eventId'] ?? '';
                     $row = [
                         ...Arr::except($message, ['eventId', 'channels', 'tags', 'metadata']),

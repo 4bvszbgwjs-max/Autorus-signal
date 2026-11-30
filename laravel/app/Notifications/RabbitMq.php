@@ -12,6 +12,7 @@ use PhpAmqpLib\Connection\AMQPConnectionFactory;
 use PhpAmqpLib\Exception\AMQPConnectionClosedException;
 use PhpAmqpLib\Exception\AMQPDataReadException;
 use PhpAmqpLib\Exception\AMQPIOException;
+use PhpAmqpLib\Exception\AMQPProtocolChannelException;
 use PhpAmqpLib\Exception\AMQPSocketException;
 use PhpAmqpLib\Exception\AMQPTimeoutException;
 use PhpAmqpLib\Message\AMQPMessage;
@@ -166,6 +167,65 @@ final class RabbitMq
                 'message_id' => $id,
             ]));
         } finally {
+            $this->close($connection);
+        }
+    }
+
+    /** @return array<string, int|null> */
+    public function deadLetterCounts(string $url, string $exchange): array
+    {
+        $connection = $this->connect($url);
+        try {
+            $counts = [];
+            foreach (['failed', 'invalid', ...array_map(fn (int $delay) => 'retry.'.$delay.'s', self::RETRY_DELAYS)] as $suffix) {
+                $channel = $connection->channel();
+                try {
+                    [, $count] = $channel->queue_declare($exchange.'.'.$suffix, passive: true);
+                    $counts[$suffix] = $count;
+                } catch (AMQPProtocolChannelException $error) {
+                    if ($error->getCode() !== 404) {
+                        throw $error;
+                    }
+                    $counts[$suffix] = null;
+                } finally {
+                    if ($channel->is_open()) {
+                        $channel->close();
+                    }
+                }
+            }
+
+            return $counts;
+        } finally {
+            $this->close($connection);
+        }
+    }
+
+    public function replayFailed(string $url, string $exchange): bool
+    {
+        $connection = $this->connect($url);
+        try {
+            $channel = $connection->channel();
+            $message = $channel->basic_get($exchange.'.failed');
+            if ($message === null) {
+                return false;
+            }
+
+            $notifications = JsonPayload::objects($message->getBody());
+            if ($notifications === []) {
+                throw ValidationException::withMessages(['queue' => 'Пакет пуст. Проверьте данные в очереди.']);
+            }
+            foreach ($notifications as $notification) {
+                if (! is_string($notification->eventId ?? null) || trim($notification->eventId) === '') {
+                    throw ValidationException::withMessages(['queue' => 'У пакета нет стабильного eventId. Для безопасного повтора исправьте данные в очереди.']);
+                }
+            }
+
+            $this->forwardIntake($connection, $exchange, $message, ['signal-intake-replayed' => true]);
+            $message->ack();
+
+            return true;
+        } finally {
+            // Any failed replay leaves the original unacknowledged.
             $this->close($connection);
         }
     }

@@ -18,14 +18,21 @@ Route::withoutMiddleware([StartSession::class, ShareErrorsFromSession::class, Va
     Route::get('/openapi', \App\Http\OpenApiController::class);
 });
 
+Route::match(['get', 'post'], '/preferences/unsubscribe/{recipient}', \App\Http\UnsubscribeController::class)
+    ->whereNumber('recipient')->middleware('signed')->name('preferences.unsubscribe');
+
 Route::prefix('admin')->name('admin.')->group(function () {
     Route::get('/', [AdminController::class, 'login'])->name('login');
     Route::post('/login', [AdminController::class, 'authenticate'])->middleware('throttle:5,1')->name('authenticate');
     Route::post('/logout', [AdminController::class, 'logout'])->name('logout');
+    Route::get('/templates', [\App\Http\AdminTemplatesController::class, 'index'])->middleware(AdminAccess::class.':list')->name('templates');
+    Route::post('/templates/publish', [\App\Http\AdminTemplatesController::class, 'publish'])->middleware(AdminAccess::class.':write')->name('templates.publish');
     Route::get('/queue', [AdminWorkspaceController::class, 'queue'])->middleware(AdminAccess::class.':list')->name('queue');
     Route::post('/scenario/preview/{key?}', [AdminController::class, 'preview'])->whereNumber('key')
         ->middleware(AdminAccess::class.':write')->name('scenario.preview');
     Route::middleware(AdminAccess::class.':admin')->group(function () {
+        Route::get('/dead-letters', [\App\Http\AdminDeadLetterController::class, 'index'])->name('dead-letters');
+        Route::post('/dead-letters/replay', [\App\Http\AdminDeadLetterController::class, 'replay'])->name('dead-letters.replay');
         Route::get('/accounts', [AdminWorkspaceController::class, 'accounts'])->name('accounts');
         Route::get('/accounts/new', [AdminWorkspaceController::class, 'accountForm'])->name('account.create');
         Route::get('/accounts/{id}', [AdminWorkspaceController::class, 'accountForm'])->whereNumber('id')->name('account.edit');

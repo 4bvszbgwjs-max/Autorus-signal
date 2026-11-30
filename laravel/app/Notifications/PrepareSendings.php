@@ -32,7 +32,7 @@ final class PrepareSendings
 
             $recipients = Resource::Recipient->query()
                 ->whereIn('phone', $active->pluck('recipientId')->unique()->values())
-                ->where('isDeleted', false)->get()->keyBy('phone');
+                ->get()->keyBy('phone');
             $explicitIds = $active->pluck('scenario_id')->filter()->unique()->values();
             $types = $active->pluck('type')->filter(fn ($type) => $type !== null)->unique()->values();
             $scenarios = Resource::Scenario->query()->where('isDeleted', false)
@@ -72,7 +72,8 @@ final class PrepareSendings
             $sendings = [];
             $prepared = [];
             foreach ($active as $message) {
-                $recipient = $recipients->get($message->recipientId);
+                $storedRecipient = $recipients->get($message->recipientId);
+                $recipient = $storedRecipient !== null && ! $storedRecipient->isDeleted ? $storedRecipient : null;
                 $explicitScenario = $message->scenario_id;
                 $scenario = $explicitScenario === null ? $defaults->get($message->type) : $byUuid->get($explicitScenario);
                 [$first, $every] = $scenarioRules[$scenario?->uuid] ?? [[], []];
@@ -81,6 +82,16 @@ final class PrepareSendings
                 $channels = $scenario === null && $explicitScenario === null
                     ? $requestedChannels[$message->id]
                     : array_map('strval', array_keys($rules));
+                $type = $message->type === 2 ? 2 : ($scenario ? $scenario->messageType : $message->type);
+                if ($type === 2 && $storedRecipient?->isSubscribe === false) {
+                    $channels = [];
+                    Resource::Sending->query()->where('message', $message->id)->whereIn('status', [0, 1])->update([
+                        'status' => NotificationStatus::UNSENT->value,
+                        'deliveryError' => 'recipient_unsubscribed',
+                        'retryAt' => null,
+                        'updatedAt' => $now,
+                    ]);
+                }
                 foreach (array_unique($channels) as $code) {
                     $sender = $available->get($code);
                     if ($sender === null) {
@@ -114,7 +125,7 @@ final class PrepareSendings
                     'id' => $message->id,
                     'channels' => $channels,
                     'scenario_id' => $scenario?->uuid ?? $explicitScenario,
-                    'type' => $scenario ? $scenario->messageType : $message->type,
+                    'type' => $type,
                 ];
             }
 

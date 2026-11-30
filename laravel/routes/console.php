@@ -1,6 +1,7 @@
 <?php
 
 use App\Notifications\DeliverSendings;
+use App\Notifications\DeliveryMetrics;
 use App\Notifications\MessageIntake;
 use App\Notifications\PrepareSendings;
 use App\Notifications\PurgeExpired;
@@ -116,6 +117,16 @@ if (config('homer.purge_expired')) {
     Schedule::command('homer:purge-expired')->everyMinute()->withoutOverlapping(5);
 }
 
+Artisan::command('signal:refresh-metrics', function (DeliveryMetrics $metrics): int {
+    $metrics->refresh();
+
+    return 0;
+})->purpose('Refresh the shared Prometheus totals snapshot');
+
+if (config('homer.metrics_cache_seconds') > 0) {
+    Schedule::command('signal:refresh-metrics')->everyMinute()->runInBackground()->withoutOverlapping(10);
+}
+
 Artisan::command('signal:purge-journals {--limit=1000} {--dry-run}', function (PurgeJournals $purge): int {
     $limit = filter_var($this->option('limit'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 1000]]);
     if ($limit === false) {
@@ -153,3 +164,24 @@ Artisan::command('signal:admin-create {login}', function (\App\Admin\AdminAccoun
 
     return 0;
 })->purpose('Create a personal administrator account');
+
+Artisan::command('signal:admin-mfa {login} {--disable}', function (\App\Admin\AdminAccounts $accounts): int {
+    $login = (string) $this->argument('login');
+    try {
+        $secret = $accounts->setTotp($login, ! $this->option('disable'));
+    } catch (\Illuminate\Validation\ValidationException $exception) {
+        $this->error($exception->getMessage());
+
+        return 1;
+    }
+
+    if ($secret !== null) {
+        $issuer = rawurlencode((string) config('homer_admin.brand'));
+        $label = $issuer.':'.rawurlencode(strtolower($login));
+        $this->line('otpauth://totp/'.$label.'?secret='.$secret.'&issuer='.$issuer.'&algorithm=SHA1&digits=6&period=30');
+    } else {
+        $this->info('Второй фактор отключён.');
+    }
+
+    return 0;
+})->purpose('Enroll, rotate or disable an administrator authenticator');

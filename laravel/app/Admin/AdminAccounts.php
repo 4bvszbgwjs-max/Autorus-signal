@@ -4,6 +4,7 @@ namespace App\Admin;
 
 use Illuminate\Database\Query\Builder;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Str;
@@ -32,7 +33,10 @@ final class AdminAccounts
         if (is_array($session) && isset($session['id'], $session['signature'])) {
             $account = $this->query()->where('id', $session['id'])->where('active', true)->first();
             if ($account !== null && hash_equals($this->signature($account), $session['signature'])) {
-                unset($account->password_hash, $account->session_version);
+                if (config('homer.admin_require_mfa') && $account->totp_secret === null) {
+                    return null;
+                }
+                unset($account->password_hash, $account->session_version, $account->totp_secret, $account->totp_last_step);
 
                 return $account;
             }
@@ -43,16 +47,19 @@ final class AdminAccounts
         $hash = config('homer.admin_password_hash');
         $signature = $request->session()->get('homer_admin');
         if (is_string($hash) && $hash !== '' && is_string($signature)
-            && hash_equals(hash('sha256', $hash), $signature) && ! $this->requiresLogin()) {
+            && hash_equals(hash('sha256', $hash), $signature) && ! config('homer.admin_require_mfa') && ! $this->requiresLogin()) {
             return (object) ['login' => 'legacy', 'role' => 'admin'];
         }
 
         return null;
     }
 
-    public function authenticate(Request $request, ?string $login, string $password): bool
+    public function authenticate(Request $request, ?string $login, string $password, ?string $code = null): bool
     {
         if (! $this->requiresLogin()) {
+            if (config('homer.admin_require_mfa')) {
+                return false;
+            }
             $hash = config('homer.admin_password_hash');
             if (! is_string($hash) || $hash === '' || ! password_verify($password, $hash)) {
                 return false;
@@ -73,11 +80,47 @@ final class AdminAccounts
             return false;
         }
 
+        if ($account->totp_secret !== null) {
+            try {
+                $step = Totp::matchStep(Crypt::decryptString($account->totp_secret), $code, now()->timestamp);
+            } catch (\Illuminate\Contracts\Encryption\DecryptException | \InvalidArgumentException) {
+                return false;
+            }
+            if ($step === null || ! $this->query()->where('id', $account->id)->where('active', true)
+                ->where('session_version', $account->session_version)
+                ->where(fn (Builder $query) => $query->whereNull('totp_last_step')->orWhere('totp_last_step', '<', $step))
+                ->update(['totp_last_step' => $step])) {
+                return false;
+            }
+        } elseif (config('homer.admin_require_mfa')) {
+            return false;
+        }
+
         $request->session()->regenerate(true);
         $request->session()->forget('homer_admin');
         $request->session()->put('signal_admin', ['id' => $account->id, 'signature' => $this->signature($account)]);
 
         return true;
+    }
+
+    public function setTotp(string $login, bool $enabled): ?string
+    {
+        return DB::transaction(function () use ($login, $enabled): ?string {
+            $account = $this->query()->where('login', strtolower($login))->lockForUpdate()->first();
+            if ($account === null) {
+                throw ValidationException::withMessages(['login' => 'Учётная запись не найдена.']);
+            }
+
+            $secret = $enabled ? Totp::generateSecret() : null;
+            $this->query()->where('id', $account->id)->update([
+                'totp_secret' => $secret === null ? null : Crypt::encryptString($secret),
+                'totp_last_step' => null,
+                'session_version' => (string) Str::uuid(),
+            ]);
+            self::audit('console', $enabled ? 'mfa_enrolled' : 'mfa_disabled', 'account', (string) $account->id);
+
+            return $secret;
+        });
     }
 
     public function save(array $input, string $actor, ?int $id = null, ?int $actorId = null): void

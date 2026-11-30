@@ -1,5 +1,8 @@
 <?php
 
+use App\Admin\AdminAccounts;
+use App\Admin\Totp;
+use App\Notifications\DeliveryMetrics;
 use App\Notifications\MessageIntake;
 use App\Notifications\PurgeJournals;
 use App\Notifications\WorkerHeartbeat;
@@ -126,7 +129,42 @@ try {
         && DB::table('admin_audit')->where('actor', 'legacy')->where('action', 'login')->exists()
         && ! DB::table('admin_audit')->where('actor', 'untrusted-input')->exists(), 'Login audit did not record attempts safely.');
 
-    echo "PASS admin headers, worker readiness, cursor pagination and journal retention\n";
+    $metrics = $app->make(DeliveryMetrics::class);
+    $metrics->refresh();
+    DB::table('messages')->where('id', $ids[0])->update(['status' => 8]);
+    DB::enableQueryLog();
+    $snapshot = $metrics->counts(true);
+    $queries = DB::getQueryLog();
+    DB::disableQueryLog();
+    DB::flushQueryLog();
+    $ensure(($snapshot['messages'][0] ?? 0) === 3 && ($metrics->counts(false)['messages'][8] ?? 0) === 1
+        && ! collect($queries)->contains(fn (array $sql) => str_contains(strtolower($sql['query']), 'group by')),
+        'Snapshot reads ran the historical aggregates or did not keep a consistent copy.');
+
+    $accounts = $app->make(AdminAccounts::class);
+    $accounts->save(['login' => 'mfa-fixture', 'role' => 'admin', 'active' => true,
+        'password' => 'synthetic-admin', 'password_confirmation' => 'synthetic-admin'], 'console');
+    $secret = $accounts->setTotp('mfa-fixture', true);
+    $newRequest = static function (): Request {
+        $request = Request::create('/admin');
+        $request->setLaravelSession(new \Illuminate\Session\Store('mfa-test', new \Illuminate\Session\ArraySessionHandler(1)));
+
+        return $request;
+    };
+    $admin = $newRequest();
+    $code = Totp::code($secret, intdiv(now()->timestamp, 30));
+    $ensure(Totp::code('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', 1) === '287082'
+        && ! $accounts->authenticate($admin, 'mfa-fixture', 'synthetic-admin')
+        && $accounts->authenticate($admin, 'mfa-fixture', 'synthetic-admin', $code)
+        && ! $accounts->authenticate($newRequest(), 'mfa-fixture', 'synthetic-admin', $code)
+        && ! property_exists($accounts->identity($admin), 'totp_secret'),
+        'Authenticator enrollment, code validation, replay protection or secret masking failed.');
+    $accounts->setTotp('mfa-fixture', false);
+    config(['homer.admin_require_mfa' => true]);
+    $ensure($accounts->identity($admin) === null && ! $accounts->authenticate($newRequest(), 'mfa-fixture', 'synthetic-admin'),
+        'MFA policy or session revocation did not apply.');
+
+    echo "PASS admin security, MFA, worker readiness, cursor pagination, journal retention and metric snapshots\n";
 } catch (Throwable $error) {
     $failed = true;
     fwrite(STDERR, $error->getMessage().PHP_EOL);

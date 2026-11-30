@@ -58,6 +58,7 @@ enum Resource: string
         }
         if ($this === self::Recipient) {
             $data['applicationFirebaseToken'] = '';
+            $data['quietHours'] = isset($data['quietHours']) ? json_decode($data['quietHours'], flags: JSON_THROW_ON_ERROR) : null;
         }
         unset($data['attempts'], $data['claimedAt'], $data['retryAt'], $data['deliveryError']);
         $jsonFields = match ($this) {

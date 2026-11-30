@@ -27,6 +27,7 @@ return [
     'admin_allowed_networks' => array_values(array_filter(array_map(
         trim(...), explode(',', (string) env('HOMER_ADMIN_ALLOWED_NETWORKS', '')),
     ), fn (string $network): bool => $network !== '')),
+    'admin_require_mfa' => (bool) env('HOMER_ADMIN_REQUIRE_MFA', false),
     'admin_password_hash' => env('HOMER_ADMIN_PASSWORD_HASH'),
     'rabbitmq_url' => env('RMQ_BROKER_URL'),
     'rabbitmq_exchange' => env('RMQ_CREATE_MESSAGE_EXCHANGE'),

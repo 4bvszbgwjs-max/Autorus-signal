@@ -6,15 +6,6 @@ use Illuminate\Support\Collection;
 
 final class ScenarioRouting
 {
-    private const DESTINATION = [
-        'notices' => 'phone',
-        'builtinEmail' => 'email',
-        'smsIdgtl' => 'phone',
-        'emailRetailRocket' => 'email',
-        'pushFirebase' => 'applicationFirebaseToken',
-        'telegram' => 'telegramChatId',
-    ];
-
     public function selectChannels(array $first, array $every, ?object $recipient, Collection $available, array $metadata): array
     {
         $chosen = [];
@@ -62,7 +53,7 @@ final class ScenarioRouting
     public function destination(array $metadata, ?object $recipient, array $rule, string $sender): ?string
     {
         $path = $rule['destinationFieldPath'] ?? '';
-        $field = $rule['destinationField'] ?? self::DESTINATION[$sender] ?? '';
+        $field = $rule['destinationField'] ?? (is_string($sender) ? ProviderKind::tryFrom($sender)?->destinationField() : null) ?? '';
         $value = $recipient?->{$field};
         if ($path !== '') {
             $value = $metadata;
