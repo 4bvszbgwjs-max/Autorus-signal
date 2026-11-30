@@ -11,6 +11,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\ValidationException;
 
 final class NotificationController
 {
@@ -21,6 +22,10 @@ final class NotificationController
         $resource = Resource::from($resource);
         $query = $resource->query();
         $rules = ['page' => 'integer|min:1', 'limit' => 'integer|min:1|max:1000'];
+        if (in_array($resource, [Resource::Message, Resource::Sending], true)) {
+            $rules['pagination'] = 'in:cursor';
+            $rules['cursor'] = 'string|max:200';
+        }
         foreach ($resource->filters() as $field) {
             $rules[$field] = match ($field) {
                 'id', 'status', 'type', 'message', 'messageType', 'level' => 'integer',
@@ -55,6 +60,26 @@ final class NotificationController
             $query->orderByDesc('timestamp')->orderByDesc('id');
         } else {
             $query->orderBy($resource->key());
+        }
+        if (($filters['pagination'] ?? null) === 'cursor' || isset($filters['cursor'])) {
+            $cursor = RecordCursor::decode($filters['cursor'] ?? null);
+            if (isset($filters['cursor']) && $cursor === null) {
+                throw ValidationException::withMessages(['cursor' => 'Invalid pagination cursor.']);
+            }
+            if (isset($filters['page'])) {
+                throw ValidationException::withMessages(['page' => 'Use either a page number or cursor pagination.']);
+            }
+
+            $result = $query->cursorPaginate($limit, cursor: $cursor);
+
+            return response()->json([
+                'meta' => [
+                    'limit' => $limit,
+                    'next_cursor' => $result->nextCursor()?->encode(),
+                    'previous_cursor' => $result->previousCursor()?->encode(),
+                ],
+                'data' => array_map($resource->serialize(...), $result->items()),
+            ]);
         }
         $result = $query->paginate($limit, page: $page);
         abort_if($page > $result->lastPage(), 404);

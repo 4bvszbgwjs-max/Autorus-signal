@@ -29,7 +29,14 @@ final class AdminController
     {
         $credentials = $request->validate(['login' => 'nullable|string|max:64', 'password' => 'required|string|max:1024']);
         if (! $accounts->authenticate($request, $credentials['login'] ?? null, $credentials['password'])) {
+            AdminAccounts::audit('anonymous', 'login_failed', 'account');
+
             return back()->withErrors(['password' => 'Неверные данные для входа.']);
+        }
+
+        $actor = $accounts->identity($request);
+        if ($actor?->login === 'legacy') {
+            AdminAccounts::audit('legacy', 'login', 'account');
         }
 
         return redirect()->route('admin.directory', ['resource' => 'channel']);
@@ -60,8 +67,15 @@ final class AdminController
             && is_string($status) && preg_match('/^[0-8]$/D', $status)) {
             $query->where('status', (int) $status);
         }
-        $rows = ($type === Resource::EventLog ? $query->cursorPaginate(25) : $query->paginate(25))
-            ->withQueryString()->through(fn (object $row) => $this->present($type, $row));
+        if (in_array($type, [Resource::EventLog, Resource::Message, Resource::Sending], true)) {
+            $token = $request->query('cursor');
+            $cursor = RecordCursor::decode($token);
+            abort_if($token !== null && $cursor === null, 404);
+            $rows = $query->cursorPaginate(25, cursor: $cursor);
+        } else {
+            $rows = $query->paginate(25);
+        }
+        $rows->withQueryString()->through(fn (object $row) => $this->present($type, $row));
 
         return view('admin', ['resource' => $type, 'rows' => $rows]);
     }

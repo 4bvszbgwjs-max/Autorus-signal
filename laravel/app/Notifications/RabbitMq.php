@@ -9,6 +9,10 @@ use PDOException;
 use PhpAmqpLib\Connection\AbstractConnection;
 use PhpAmqpLib\Connection\AMQPConnectionConfig;
 use PhpAmqpLib\Connection\AMQPConnectionFactory;
+use PhpAmqpLib\Exception\AMQPConnectionClosedException;
+use PhpAmqpLib\Exception\AMQPDataReadException;
+use PhpAmqpLib\Exception\AMQPIOException;
+use PhpAmqpLib\Exception\AMQPSocketException;
 use PhpAmqpLib\Exception\AMQPTimeoutException;
 use PhpAmqpLib\Message\AMQPMessage;
 use PhpAmqpLib\Wire\AMQPTable;
@@ -20,9 +24,43 @@ final class RabbitMq
 
     private const ATTEMPTS_HEADER = 'signal-intake-attempts';
 
-    public function __construct(private readonly ProviderAmqpEndpoint $endpoint) {}
+    public function __construct(
+        private readonly ProviderAmqpEndpoint $endpoint,
+        private readonly WorkerHeartbeat $heartbeats,
+    ) {}
 
     public function consume(MessageIntake $intake, string $url, string $exchange, bool $once): void
+    {
+        $failures = 0;
+        while (true) {
+            $started = hrtime(true);
+            try {
+                $this->consumeConnection($intake, $url, $exchange, $once);
+
+                return;
+            } catch (AMQPConnectionClosedException | AMQPDataReadException | AMQPIOException | AMQPSocketException | AMQPTimeoutException | DeliveryFailure $error) {
+                $temporary = match (true) {
+                    $error instanceof DeliveryFailure => $error->retry || $error->uncertain,
+                    $error instanceof AMQPConnectionClosedException => ! in_array($error->getCode(), [403, 404, 530], true),
+                    default => true,
+                };
+                if (hrtime(true) - $started >= 60_000_000_000) {
+                    $failures = 0;
+                }
+                if ($once || ! $temporary || $failures === 4) {
+                    throw $error;
+                }
+                $delay = 2 ** $failures++;
+                logger()->warning('RabbitMQ consumer reconnect scheduled.', [
+                    'error_class' => $error::class, 'attempt' => $failures, 'delay_seconds' => $delay,
+                ]);
+                // The failed connection is closed before waiting, so broker deliveries can be requeued.
+                usleep(($delay * 1000 + random_int(0, 250)) * 1000);
+            }
+        }
+    }
+
+    private function consumeConnection(MessageIntake $intake, string $url, string $exchange, bool $once): void
     {
         $connection = $this->connect($url);
         try {
@@ -56,6 +94,9 @@ final class RabbitMq
             });
 
             while ($channel->is_consuming()) {
+                if (! $once) {
+                    $this->heartbeats->tick('consumer');
+                }
                 try {
                     $channel->wait(null, false, $once ? 10 : 5);
                 } catch (AMQPTimeoutException) {

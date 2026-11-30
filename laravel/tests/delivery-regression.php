@@ -705,8 +705,13 @@ $cases = [
                 ->where('uuid', 'synthetic-provider-id')->where('status', 7)->exists()) {
             throw new RuntimeException('Deletion did not safely cancel pending sendings or changed delivery history.');
         }
+        $disabledChannel = $createChannel();
+        $disabled = $request('POST', 'sending', array_replace($payload, ['channel' => $disabledChannel]), 201)['data'];
+        $request('DELETE', 'channel/'.$disabledChannel, [], 204);
         $delivery = $app->make(App\Notifications\DeliverSendings::class);
-        if ($delivery->batch(10) !== 1 || DB::table('sendings')->where('id', $standalone['id'])->value('attempts') !== 1
+        $counts = ['claimed' => 2, 'skipped' => 1, 'sent' => 0, 'retried' => 0, 'failed' => 1, 'unsettled' => 0];
+        if ($delivery->batchWithResults(10) !== $counts || DB::table('sendings')->where('id', $standalone['id'])->value('attempts') !== 1
+            || DB::table('sendings')->where('id', $disabled['id'])->value('deliveryError') !== 'channel_disabled'
             || DB::table('sendings')->whereIn('id', $pending)->where('attempts', '<>', 0)->exists()) {
             throw new RuntimeException('The worker claimed a cancelled delivery or skipped a standalone sending.');
         }

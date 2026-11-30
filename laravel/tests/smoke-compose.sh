@@ -10,7 +10,8 @@ unset POSTGRES_PASSWORD RABBITMQ_PASSWORD RMQ_CREATE_MESSAGE_EXCHANGE HOMER_PROV
 unset HOMER_CALLBACK_API_TOKEN HOMER_PROVIDER_SMTP_RELAYS HOMER_PROVIDER_AMQP_BROKERS
 unset HOMER_PROVIDER_AMQP_ALLOW_INTAKE_BROKER HOMER_METRICS_CACHE_SECONDS HOMER_METRICS_TOKEN
 unset DB_HOST DB_PORT DB_SSLMODE DB_SSLROOTCERT SESSION_DRIVER CACHE_STORE HOMER_API_RATE_LIMIT HOMER_CALLBACK_RATE_LIMIT
-unset HOMER_UNAUTHENTICATED_RATE_LIMIT HOMER_TRUSTED_PROXIES
+unset HOMER_UNAUTHENTICATED_RATE_LIMIT HOMER_TRUSTED_PROXIES HOMER_API_TOKEN_RATE_LIMIT HOMER_CALLBACK_TOKEN_RATE_LIMIT
+unset HOMER_READINESS_WORKERS HOMER_WORKER_HEARTBEAT_TIMEOUT HOMER_EVENTLOG_RETENTION_DAYS HOMER_ADMIN_AUDIT_RETENTION_DAYS SESSION_COOKIE HOMER_ADMIN_ALLOWED_NETWORKS
 env_file="$(mktemp)"
 host_fixtures="$(mktemp)"
 chmod 600 "$env_file"
@@ -72,6 +73,7 @@ printf 'Bundled PostgreSQL remains available locally and external PostgreSQL def
 "${compose[@]}" exec -T web php tests/admin-transfer-regression.php
 "${compose[@]}" exec -T web php tests/admin-access-regression.php
 "${compose[@]}" exec -T web php tests/delivery-concurrency-regression.php
+"${compose[@]}" exec -T web php tests/operations-regression.php
 # Migrations already succeeded above. Release the stopped test container before adding two workers.
 "${compose[@]}" rm -f migrate
 "${compose[@]}" up -d --no-deps --wait --wait-timeout 120 --scale delivery=2 scheduler delivery
@@ -80,6 +82,7 @@ for container in $("${compose[@]}" ps -q scheduler delivery); do
     test "$(docker exec "$container" id -u)" = 10001
 done
 "${compose[@]}" exec -T web php < tests/smoke-compose.php
+"${compose[@]}" exec -T web curl -fsS --max-time 10 http://127.0.0.1:8000/ready/workers
 
 # This stack has its own database. Stopping it must affect readiness, not liveness.
 "${compose[@]}" stop postgres
@@ -92,5 +95,5 @@ printf 'Readiness returns 503 during a database outage and recovers after restar
 
 # Verify rollback and re-application of the release migrations on disposable data.
 "${compose[@]}" stop consumer scheduler delivery
-"${compose[@]}" exec -T web php artisan migrate:rollback --step=4 --force --no-interaction
+"${compose[@]}" exec -T web php artisan migrate:rollback --step=6 --force --no-interaction
 "${compose[@]}" exec -T web php artisan migrate --force --no-interaction

@@ -90,7 +90,6 @@
             $pages = $panel === 'accounts' ? $accounts : $audit;
         @endphp
         <footer class="pagination">
-            <span>Страница {{ $pages->currentPage() }} из {{ $pages->lastPage() }}</span>
             @if ($pages->previousPageUrl()) <a href="{{ $pages->previousPageUrl() }}">Назад</a> @endif
             @if ($pages->nextPageUrl()) <a href="{{ $pages->nextPageUrl() }}">Далее</a> @endif
         </footer>

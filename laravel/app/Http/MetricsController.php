@@ -19,7 +19,7 @@ final class MetricsController
 
         $seconds = config('homer.metrics_cache_seconds');
         $body = $seconds > 0
-            ? Cache::remember('homer:metrics:v2', $seconds, $this->collectMetrics(...))
+            ? Cache::flexible('homer:metrics:v2', [$seconds, 6 * $seconds], $this->collectMetrics(...), ['seconds' => 60])
             : $this->collectMetrics();
 
         return response($body, 200, ['Content-Type' => 'text/plain; version=0.0.4; charset=utf-8']);

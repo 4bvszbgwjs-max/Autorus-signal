@@ -169,7 +169,7 @@
                     </table>
                 </div>
                 <footer class="pagination">
-                    @if ($resource !== App\Notifications\Resource::EventLog)
+                    @if ($rows instanceof Illuminate\Pagination\LengthAwarePaginator)
                         <span>Страница {{ $rows->currentPage() }} из {{ $rows->lastPage() }}</span>
                     @endif
                     @if ($rows->previousPageUrl()) <a href="{{ $rows->previousPageUrl() }}">Назад</a> @endif

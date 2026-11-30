@@ -29,6 +29,14 @@ final class OpenApiController
                     503 => ['description' => 'PostgreSQL is unavailable'],
                 ],
             ]],
+            '/ready/workers' => ['get' => [
+                'operationId' => 'getWorkerReadiness',
+                'security' => [],
+                'responses' => [
+                    200 => ['description' => 'Configured worker groups have recent heartbeats, or worker checks are disabled'],
+                    503 => ['description' => 'A worker group heartbeat is missing or stale, or PostgreSQL is unavailable'],
+                ],
+            ]],
             '/metrics' => ['get' => [
                 'operationId' => 'getMetrics',
                 'security' => (string) config('homer.metrics_token') !== '' ? [['metricsBearerAuth' => []]] : [],
@@ -42,6 +50,14 @@ final class OpenApiController
             $base = '/api/v1/'.$resource.'/';
             $id = $resource === 'channel' ? 'code' : 'id';
             $paths[$base]['get'] = [...$this->operation('list_'.$resource, 200), 'parameters' => $pagination];
+            if (in_array($resource, ['message', 'sending'], true)) {
+                array_push($paths[$base]['get']['parameters'],
+                    ['name' => 'pagination', 'in' => 'query', 'schema' => ['type' => 'string', 'enum' => ['cursor']],
+                        'description' => 'Cursor mode returns meta.limit, meta.next_cursor and meta.previous_cursor without counting all matches.'],
+                    ['name' => 'cursor', 'in' => 'query', 'schema' => ['type' => 'string', 'maxLength' => 200],
+                        'description' => 'An opaque cursor returned by the preceding request. Retain all filters. Do not combine with page.'],
+                );
+            }
             $detail = $base.'{'.$id.'}/';
             $paths[$detail] = [
                 'parameters' => [[

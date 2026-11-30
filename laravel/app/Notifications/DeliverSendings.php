@@ -20,51 +20,64 @@ final class DeliverSendings
 
     public function batch(int $limit, ?callable $shouldStop = null): int
     {
+        return $this->batchWithResults($limit, $shouldStop)['claimed'];
+    }
+
+    /** @return array{claimed: int, skipped: int, sent: int, retried: int, failed: int, unsettled: int} */
+    public function batchWithResults(int $limit, ?callable $shouldStop = null): array
+    {
+        $counts = ['claimed' => 0, 'skipped' => 0, 'sent' => 0, 'retried' => 0, 'failed' => 0, 'unsettled' => 0];
         $this->finishStale($limit);
-        for ($processed = 0; $processed < $limit && ($shouldStop === null || ! $shouldStop()); $processed++) {
+        while ($counts['claimed'] < $limit && ($shouldStop === null || ! $shouldStop())) {
             $sending = $this->claim();
             if ($sending === null) {
                 break;
             }
-
-            $channel = Resource::Channel->query()->where('code', $sending->channel)->where('isDeleted', false)->first();
-            if ($channel === null) {
-                $this->finish($sending, ['status' => 4, 'deliveryError' => 'channel_disabled']);
-                continue;
-            }
-
-            try {
-                $config = json_decode(Crypt::decryptString($channel->config), true, flags: JSON_THROW_ON_ERROR);
-            } catch (Throwable) {
-                $this->finish($sending, ['status' => 4, 'deliveryError' => 'channel_configuration_invalid']);
-                continue;
-            }
-            $message = Resource::Message->query()->where('id', $sending->message)->first();
-            if ($message?->isDeleted) {
-                $this->finish($sending, ['status' => 4, 'deliveryError' => 'message_deleted']);
-                continue;
-            }
-
-            try {
-                $uuid = $this->providers->send($channel->sender, $config, $sending, $message);
-                $result = ['uuid' => $uuid, 'status' => 3, 'deliveryError' => null];
-            } catch (DeliveryFailure $error) {
-                $retry = $error->retry && $sending->attempts < self::MAX_ATTEMPTS;
-                $result = [
-                    'status' => $retry ? 1 : ($error->uncertain ? 5 : 4),
-                    'retryAt' => $retry ? now()->addSeconds(15 * (2 ** ($sending->attempts - 1))) : null,
-                    'deliveryError' => $error->getMessage(),
-                ];
-            } catch (Throwable $error) {
-                logger()->warning('Delivery outcome unknown', ['sending_id' => $sending->id, 'error_class' => $error::class]);
-                // The provider may have accepted the request before the connection failed.
-                $result = ['status' => 5, 'deliveryError' => 'delivery_outcome_unknown'];
-            }
-
-            $this->finish($sending, $result);
+            $counts['claimed']++;
+            [$outcome, $result] = $this->dispatch($sending);
+            $counts[$this->finish($sending, $result) ? $outcome : 'unsettled']++;
         }
 
-        return $processed;
+        return $counts;
+    }
+
+    /** @return array{0: 'skipped'|'sent'|'retried'|'failed', 1: array} */
+    private function dispatch(object $sending): array
+    {
+        $channel = Resource::Channel->query()->where('code', $sending->channel)->where('isDeleted', false)->first();
+        if ($channel === null) {
+            return ['skipped', ['status' => NotificationStatus::UNSENT->value, 'deliveryError' => 'channel_disabled']];
+        }
+
+        try {
+            $config = json_decode(Crypt::decryptString($channel->config), true, flags: JSON_THROW_ON_ERROR);
+        } catch (Throwable) {
+            return ['skipped', ['status' => NotificationStatus::UNSENT->value, 'deliveryError' => 'channel_configuration_invalid']];
+        }
+        $message = Resource::Message->query()->where('id', $sending->message)->first();
+        if ($message?->isDeleted) {
+            return ['skipped', ['status' => NotificationStatus::UNSENT->value, 'deliveryError' => 'message_deleted']];
+        }
+
+        try {
+            $uuid = $this->providers->send($channel->sender, $config, $sending, $message);
+
+            return ['sent', ['uuid' => $uuid, 'status' => NotificationStatus::SENT->value, 'deliveryError' => null]];
+        } catch (DeliveryFailure $error) {
+            $retry = $error->retry && $sending->attempts < self::MAX_ATTEMPTS;
+
+            return [$retry ? 'retried' : 'failed', [
+                'status' => $retry ? NotificationStatus::READY->value
+                    : ($error->uncertain ? NotificationStatus::UNDELIVERED->value : NotificationStatus::UNSENT->value),
+                'retryAt' => $retry ? now()->addSeconds(15 * (2 ** ($sending->attempts - 1)) + random_int(0, 5)) : null,
+                'deliveryError' => $error->getMessage(),
+            ]];
+        } catch (Throwable $error) {
+            logger()->warning('Delivery outcome unknown', ['sending_id' => $sending->id, 'error_class' => $error::class]);
+
+            // The provider may have accepted the request before the connection failed.
+            return ['failed', ['status' => NotificationStatus::UNDELIVERED->value, 'deliveryError' => 'delivery_outcome_unknown']];
+        }
     }
 
     private function claim(): ?object
@@ -107,9 +120,9 @@ final class DeliverSendings
         }
     }
 
-    private function finish(object $sending, array $changes, bool $stale = false): void
+    private function finish(object $sending, array $changes, bool $stale = false): bool
     {
-        DB::transaction(function () use ($sending, $changes, $stale): void {
+        return DB::transaction(function () use ($sending, $changes, $stale): bool {
             // Serialize aggregate updates for all sendings belonging to one message.
             $parentId = $sending->message === null
                 ? null
@@ -135,6 +148,8 @@ final class DeliverSendings
                     'tracing' => 'sending_id='.$sending->id,
                 ]);
             }
+
+            return $updated > 0;
         }, 3);
     }
 

@@ -13,6 +13,7 @@ use Illuminate\View\Middleware\ShareErrorsFromSession;
 Route::withoutMiddleware([StartSession::class, ShareErrorsFromSession::class, ValidateCsrfToken::class])->group(function () {
     Route::get('/ping', fn () => response()->json(['meta' => (object) [], 'data' => []]));
     Route::get('/ready', ReadinessController::class);
+    Route::get('/ready/workers', [ReadinessController::class, 'workers']);
     Route::get('/metrics', MetricsController::class);
     Route::get('/openapi', \App\Http\OpenApiController::class);
 });
