@@ -11,6 +11,7 @@ use Illuminate\Http\Client\Request as ProviderRequest;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
@@ -44,9 +45,9 @@ $request = function (string $method, string $path, array $payload, int $expected
     return $response->getContent() === '' ? [] : json_decode($response->getContent(), true, flags: JSON_THROW_ON_ERROR);
 };
 
-$createChannel = function () use ($request): string {
+$createChannel = function (string $sender = 'smsIdgtl') use ($request): string {
     $code = 'review-'.Str::lower(Str::random(10));
-    $request('POST', 'channel', ['code' => $code, 'name' => 'Regression channel', 'sender' => 'smsIdgtl'], 201);
+    $request('POST', 'channel', ['code' => $code, 'name' => 'Regression channel', 'sender' => $sender], 201);
 
     return $code;
 };
@@ -177,6 +178,7 @@ $cases = [
     'provider callbacks, aggregate statuses and cascade' => function () use ($request, $createChannel): void {
         $channel = $createChannel();
         $message = $request('POST', 'message', ['recipientId' => 'synthetic-recipient'], 200)['data'][0];
+        DB::table('messages')->where('id', $message['id'])->update(['status' => 1]);
         $providerId = (string) Str::uuid();
         $sending = $request('POST', 'sending', [
             'channel' => $channel,
@@ -255,6 +257,131 @@ $cases = [
         }
         $request('DELETE', 'channel/'.$channel, [], 204);
         $request('GET', 'sending/'.$sending['id'], [], 404);
+    },
+    'deleting sendings refreshes the parent' => function () use ($request, $createChannel): void {
+        $failedChannel = $createChannel();
+        $sentChannel = $createChannel();
+        $parent = $request('POST', 'message', ['subject' => 'Deletion rollup'], 200)['data'][0];
+        $id = $parent['id'];
+        $child = ['message' => $id, 'content' => 'Synthetic delivery'];
+        $sent = $request('POST', 'sending', $child + ['channel' => $sentChannel], 201)['data'];
+        $failed = $request('POST', 'sending', $child + ['channel' => $failedChannel], 201)['data'];
+        DB::table('sendings')->where('id', $sent['id'])->update(['status' => 3]);
+        DB::table('sendings')->where('id', $failed['id'])->update(['status' => 4]);
+        DB::table('messages')->where('id', $id)->update(['status' => 4]);
+        $request('DELETE', 'sending/'.$failed['id'], [], 204);
+        $request('DELETE', 'sending/'.$failed['id'], [], 404);
+        if (DB::table('messages')->where('id', $id)->value('status') !== 3) {
+            throw new RuntimeException('Removing a failed sending did not reveal the remaining successful sending.');
+        }
+
+        $failed = $request('POST', 'sending', $child + ['channel' => $failedChannel], 201)['data'];
+        DB::table('sendings')->where('id', $failed['id'])->update(['status' => 4]);
+        DB::table('messages')->where('id', $id)->update(['status' => 4]);
+        $request('DELETE', 'channel/'.$failedChannel, [], 204);
+        if (DB::table('messages')->where('id', $id)->value('status') !== 3) {
+            throw new RuntimeException('Deleting a channel did not refresh the status of affected notifications.');
+        }
+
+        DB::table('sendings')->where('id', $sent['id'])->update(['claimedAt' => now()]);
+        $request('PATCH', 'sending/bulk/remove', ['id' => $sent['id']], 409);
+        DB::table('sendings')->where('id', $sent['id'])->update(['claimedAt' => null]);
+        $request('PATCH', 'sending/bulk/remove', [['id' => $sent['id']]], 200);
+        $request('PATCH', 'sending/bulk/remove', [['id' => $sent['id']]], 200);
+        if (DB::table('messages')->where('id', $id)->value('status') !== 4
+            || DB::table('sendings')->where('message', $id)->exists()) {
+            throw new RuntimeException('Removing the last sending kept the notification in a sent state.');
+        }
+    },
+    'moving or marking a sending refreshes affected notifications' => function () use ($app, $request, $createChannel): void {
+        $channel = $createChannel();
+        $source = $request('POST', 'message', ['subject' => 'Source'], 200)['data'][0]['id'];
+        $target = $request('POST', 'message', ['subject' => 'Target'], 200)['data'][0]['id'];
+        DB::table('messages')->whereIn('id', [$source, $target])->update(['status' => 1]);
+        $sending = ['channel' => $channel, 'content' => 'Synthetic', 'mustBeSend' => '2099-01-01T00:00:00Z'];
+        $request('POST', 'sending', $sending + ['message' => $source, 'uuid' => 'source-ok'], 201);
+        $request('POST', 'sending', $sending + ['message' => $target, 'uuid' => 'target-ok'], 201);
+        $failed = $request('POST', 'sending', $sending + ['message' => $source, 'uuid' => 'movable'], 201)['data']['id'];
+        $path = 'sending/'.$failed;
+        $request('PATCH', 'sending/status', [
+            ['uuid' => 'source-ok', 'status' => 3], ['uuid' => 'target-ok', 'status' => 3], ['uuid' => 'movable', 'status' => 4],
+        ], 200);
+        DB::table('sendings')->where('id', $failed)->update(['claimedAt' => now()]);
+        $request('PATCH', $path, ['message' => $target], 409);
+        $request('PATCH', $path, ['isDeleted' => true], 409);
+        DB::table('sendings')->where('id', $failed)->update(['claimedAt' => null]);
+        $request('PATCH', $path, ['message' => (string) $target], 200);
+        $status = fn (int $id) => $request('GET', 'message/'.$id, [], 200)['data']['status'];
+        if ($status($source) !== 3 || $status($target) !== 4) {
+            throw new RuntimeException('Moving a failed sending did not refresh both notifications.');
+        }
+
+        DB::table('sendings')->where('id', $failed)->update(['status' => 0, 'expire' => now()->subDay()]);
+        $request('PATCH', $path, ['isDeleted' => true], 200);
+        $request('PATCH', 'sending/status', ['uuid' => 'target-ok', 'status' => 7], 200);
+        $app->make(App\Notifications\DeliverSendings::class)->batch(1);
+        if ($status($target) !== 7 || DB::table('sendings')->where('id', $failed)->value('status') !== 0) {
+            throw new RuntimeException('A marked sending influenced the parent or was expired by the worker.');
+        }
+
+        $request('PATCH', $path, ['isDeleted' => false], 200);
+        if ($status($target) !== 1) {
+            throw new RuntimeException('Restoring a pending sending did not refresh its notification.');
+        }
+        $request('PATCH', $path, ['message' => null], 200);
+        if ($status($target) !== 7) {
+            throw new RuntimeException('Detaching a sending did not refresh its former notification.');
+        }
+        $empty = $request('POST', 'message', ['subject' => 'Only sending'], 200)['data'][0]['id'];
+        DB::table('messages')->where('id', $empty)->update(['status' => 1]);
+        $request('PATCH', $path, ['message' => $empty], 200);
+        $request('PATCH', $path, ['isDeleted' => true], 200);
+        if ($status($empty) !== 4) {
+            throw new RuntimeException('Marking the last active sending left the notification queued.');
+        }
+    },
+    'linked sendings preserve preparation and refresh prepared notifications' => function () use ($app, $request, $createChannel): void {
+        $manual = $createChannel();
+        $automatic = $createChannel();
+        $phone = Str::random(16);
+        $request('POST', 'recipient', ['phone' => $phone], 201);
+        $scenario = $request('POST', 'scenario', ['channelsFirstOf' => [['channel' => $automatic, 'isActive' => true]]], 201)['data'];
+        $source = $request('POST', 'message', ['subject' => 'Prepared source'], 200)['data'][0]['id'];
+        $prepare = $app->make(PrepareSendings::class);
+        $prepare->batch(100);
+        $data = ['channel' => $manual, 'content' => 'Synthetic', 'destination' => $phone, 'message' => $source];
+        $request('POST', 'sending', $data + ['uuid' => 'already-sent'], 201);
+        $request('PATCH', 'sending/status', ['uuid' => 'already-sent', 'status' => 3], 200);
+        $pending = $request('POST', 'sending', $data + ['uuid' => 'to-move'], 201)['data']['id'];
+        $status = fn (int $id) => $request('GET', 'message/'.$id, [], 200)['data']['status'];
+        if ($status($source) !== 1) {
+            throw new RuntimeException('Adding a new sending did not refresh a previously sent notification.');
+        }
+
+        $target = $request('POST', 'message', ['scenario_id' => $scenario['uuid'], 'recipientId' => $phone], 200)['data'][0]['id'];
+        $request('PATCH', 'sending/'.$pending, ['message' => $target], 200);
+        if ($status($source) !== 3 || $status($target) !== 0) {
+            throw new RuntimeException('A transfer changed the target before its scenario could be prepared.');
+        }
+        $request('PATCH', 'sending/status', ['uuid' => 'to-move', 'status' => 3], 200);
+        if ($status($target) !== 0) {
+            throw new RuntimeException('A callback skipped scenario preparation.');
+        }
+        $prepare->batch(100);
+        if ($status($target) !== 1 || DB::table('sendings')->where('message', $target)->where('channel', $automatic)->count() !== 1) {
+            throw new RuntimeException('Preparation did not generate the scenario sending after a transfer.');
+        }
+
+        $linked = $request('POST', 'message', ['subject' => 'Prepared with an existing sending'], 200)['data'][0]['id'];
+        $request('POST', 'sending', ['message' => $linked] + $data + ['uuid' => 'sent-before-prepare'], 201);
+        $request('PATCH', 'sending/status', ['uuid' => 'sent-before-prepare', 'status' => 7], 200);
+        if ($status($linked) !== 0) {
+            throw new RuntimeException('Linking a sending to a new notification skipped preparation.');
+        }
+        $prepare->batch(100);
+        if ($status($linked) !== 7) {
+            throw new RuntimeException('Preparation ignored an existing delivered sending.');
+        }
     },
     'batched callbacks write sendings and messages in two updates' => function () use ($request, $createChannel): void {
         $channel = $createChannel();
@@ -355,6 +482,36 @@ $cases = [
             throw new RuntimeException('The worker ignored direct channels on a message without a scenario.');
         }
     },
+    'first available channel requires a destination' => function () use ($app, $request, $createChannel): void {
+        $email = $createChannel('builtinEmail');
+        $sms = $createChannel();
+        $phone = Str::random(16);
+        $request('POST', 'recipient', ['phone' => $phone], 201);
+        $scenario = $request('POST', 'scenario', [
+            'channelsFirstOf' => [
+                ['channel' => $email, 'isActive' => true, 'destinationFieldPath' => 'contact.email'],
+                ['channel' => $sms, 'isActive' => true],
+            ],
+            'channelsEveryOf' => [
+                ['channel' => $sms, 'isActive' => true, 'destinationFieldPath' => 'contact.backupPhone'],
+            ],
+        ], 201)['data'];
+        $input = ['recipientId' => $phone, 'scenario_id' => $scenario['uuid']];
+        $fallback = $request('POST', 'message', $input, 200)['data'][0];
+        $preferred = $request('POST', 'message', $input + ['metadata' => ['contact' => ['email' => 'test@example.invalid']]], 200)['data'][0];
+        $app->make(PrepareSendings::class)->batch(100);
+        foreach ([
+            [$fallback, $sms, $phone],
+            [$preferred, $email, 'test@example.invalid'],
+        ] as [$message, $expectedChannel, $expectedDestination]) {
+            $sendings = DB::table('sendings')->where('message', $message['id'])->get();
+            if ($sendings->count() !== 1 || $sendings[0]->channel !== $expectedChannel
+                || $sendings[0]->destination !== $expectedDestination
+                || DB::table('messages')->where('id', $message['id'])->value('status') !== 1) {
+                throw new RuntimeException('The first available channel did not use a valid destination.');
+            }
+        }
+    },
     'batch preparation update count and routing' => function () use ($app, $request, $createChannel): void {
         $channel = $createChannel();
         $phone = Str::random(16);
@@ -390,6 +547,9 @@ $cases = [
         $sending = $request('POST', 'sending', ['channel' => $active, 'content' => 'Metrics fixture'], 201)['data'];
         DB::table('messages')->where('id', $message['id'])->update(['status' => 7]);
         DB::table('sendings')->where('id', $sending['id'])->update(['status' => 3]);
+        $previousCacheSeconds = config('homer.metrics_cache_seconds');
+        config(['homer.metrics_cache_seconds' => 10]);
+        Cache::forget('homer:metrics:v1');
         $response = $kernel->handle(Request::create('/metrics'));
         $body = $response->getContent();
         foreach ([
@@ -402,6 +562,20 @@ $cases = [
             if ($response->getStatusCode() !== 200 || ! str_contains($body, $sample."\n")) {
                 throw new RuntimeException('Unexpected Prometheus metric: '.$sample);
             }
+        }
+        DB::table('sendings')->where('id', $sending['id'])->update(['status' => 4]);
+        try {
+            if ($kernel->handle(Request::create('/metrics'))->getContent() !== $body) {
+                throw new RuntimeException('The second scrape did not reuse the cached metrics.');
+            }
+            config(['homer.metrics_cache_seconds' => 0]);
+            $updated = $kernel->handle(Request::create('/metrics'))->getContent();
+            if (! str_contains($updated, 'homer_sendings_statistics_status{Status="UNSENT"} 1'."\n")) {
+                throw new RuntimeException('The scrape did not read current metrics with caching disabled.');
+            }
+        } finally {
+            config(['homer.metrics_cache_seconds' => $previousCacheSeconds]);
+            Cache::forget('homer:metrics:v1');
         }
     },
     'worker cancellation and stale claims' => function () use ($app, $request, $createChannel): void {
@@ -541,8 +715,10 @@ $cases = [
     },
     'outgoing Notices brokers are restricted to approved endpoints' => function () use ($app): void {
         $previousUrl = config('homer.rabbitmq_url');
+        $previousTrust = config('homer.provider_amqp_allow_intake_broker');
         config([
             'homer.rabbitmq_url' => 'amqps://private.provider.invalid',
+            'homer.provider_amqp_allow_intake_broker' => false,
             'homer.provider_amqp_brokers' => [
                 'amqp://public.provider.invalid:5672' => null,
                 'amqps://mixed.provider.invalid:5671' => '10.0.0.1',
@@ -551,6 +727,18 @@ $cases = [
         ]);
         try {
             $endpoints = $app->make(ProviderAmqpEndpoint::class);
+            try {
+                $endpoints->addresses('amqps', 'private.provider.invalid', 5671);
+                throw new RuntimeException('An incoming broker was implicitly trusted for outgoing Notices.');
+            } catch (DeliveryFailure $failure) {
+                if ($failure->getMessage() !== 'amqp_broker_not_allowed') {
+                    throw $failure;
+                }
+            }
+            if ($endpoints->addresses('amqp', 'public.provider.invalid', 5672) !== ['93.184.216.34']) {
+                throw new RuntimeException('An explicitly approved AMQP broker was blocked.');
+            }
+            config(['homer.provider_amqp_allow_intake_broker' => true]);
             if ($endpoints->addresses('amqps', 'private.provider.invalid', 5671) !== ['10.0.0.1']
                 || $endpoints->addresses('amqp', 'public.provider.invalid', 5672) !== ['93.184.216.34']) {
                 throw new RuntimeException('An approved AMQP endpoint was not pinned to its checked DNS address.');
@@ -574,7 +762,27 @@ $cases = [
                 }
             }
         } finally {
-            config(['homer.rabbitmq_url' => $previousUrl, 'homer.provider_amqp_brokers' => []]);
+            config([
+                'homer.rabbitmq_url' => $previousUrl,
+                'homer.provider_amqp_allow_intake_broker' => $previousTrust,
+                'homer.provider_amqp_brokers' => [],
+            ]);
+        }
+    },
+    'IPv6 provider address classification' => function () use ($app): void {
+        $dns = $app->make(ProviderDns::class);
+        foreach (['2001:db8::1', '3fff::1', '3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff', '2001::1', '2002::1', '64:ff9b::1', '5f00::1'] as $ip) {
+            try {
+                $dns->addresses($ip, trustedBroker: true);
+                throw new RuntimeException('A reserved IPv6 address was accepted: '.$ip);
+            } catch (DeliveryFailure $failure) {
+                if ($failure->getMessage() !== 'provider_address_not_allowed') {
+                    throw $failure;
+                }
+            }
+        }
+        if ($dns->addresses('3fff:1000::1', trustedBroker: true) !== ['[3fff:1000::1]']) {
+            throw new RuntimeException('The documentation range mask exceeded /20.');
         }
     },
     'expiry preview and cleanup' => function () use ($request, $createChannel): void {

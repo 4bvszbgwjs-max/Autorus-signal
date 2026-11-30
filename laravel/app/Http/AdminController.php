@@ -102,7 +102,7 @@ final class AdminController
         if (! ($record['isDeleted'] ?? false)) {
             $first = json_decode(json_encode($record['channelsFirstOf'] ?? [], JSON_THROW_ON_ERROR), true, flags: JSON_THROW_ON_ERROR);
             $every = json_decode(json_encode($record['channelsEveryOf'] ?? [], JSON_THROW_ON_ERROR), true, flags: JSON_THROW_ON_ERROR);
-            $rules = $routing->selectChannels($first, $every, $recipient, $available);
+            $rules = $routing->selectChannels($first, $every, $recipient, $available, $metadata);
             foreach ($rules as $code => $rule) {
                 $selection[] = [
                     'code' => $code,
@@ -263,6 +263,12 @@ final class AdminController
         $result = [];
         foreach ($schema as $name => [, $type]) {
             $value = $fields[$name] ?? null;
+            if ($resource === Resource::Recipient && $name === 'email' && array_key_exists($name, $fields)
+                && ($value === null || $value === '')) {
+                $result[$name] = null;
+
+                continue;
+            }
             if (! is_string($value) || $value === '' || $type === 'readonly') {
                 continue;
             }

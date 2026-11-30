@@ -18,6 +18,8 @@ final class RabbitMq
 {
     private const RETRY_DELAYS = [1, 2, 4];
 
+    private const ATTEMPTS_HEADER = 'signal-intake-attempts';
+
     public function __construct(private readonly ProviderAmqpEndpoint $endpoint) {}
 
     public function consume(MessageIntake $intake, string $url, string $exchange, bool $once): void
@@ -30,9 +32,22 @@ final class RabbitMq
             $channel->queue_bind($exchange, $exchange, '');
             $failedQueue = $exchange.'.failed';
             $channel->queue_declare($failedQueue, false, true, false, false);
+            $retryQueues = [];
+            foreach (self::RETRY_DELAYS as $delay) {
+                $retryQueue = $exchange.'.retry.'.$delay.'s';
+                $channel->queue_declare($retryQueue, false, true, false, false, false, new AMQPTable([
+                    'x-queue-type' => 'quorum',
+                    'x-overflow' => 'reject-publish',
+                    'x-dead-letter-strategy' => 'at-least-once',
+                    'x-message-ttl' => $delay * 1000,
+                    'x-dead-letter-exchange' => '',
+                    'x-dead-letter-routing-key' => $exchange,
+                ]));
+                $retryQueues[] = $retryQueue;
+            }
             $channel->basic_qos(0, 10, false);
-            $channel->basic_consume($exchange, '', false, false, false, false, function (AMQPMessage $message) use ($intake, $connection, $failedQueue, $once): void {
-                $this->process($intake, $connection, $failedQueue, $message);
+            $channel->basic_consume($exchange, '', false, false, false, false, function (AMQPMessage $message) use ($intake, $connection, $retryQueues, $failedQueue, $once): void {
+                $this->process($intake, $connection, $retryQueues, $failedQueue, $message);
                 if ($once) {
                     $message->getChannel()->basic_cancel($message->getConsumerTag());
                 }
@@ -52,38 +67,42 @@ final class RabbitMq
         }
     }
 
-    private function process(MessageIntake $intake, AbstractConnection $connection, string $failedQueue, AMQPMessage $message): void
+    private function process(MessageIntake $intake, AbstractConnection $connection, array $retryQueues, string $failedQueue, AMQPMessage $message): void
     {
-        for ($attempt = 0; ; $attempt++) {
-            try {
-                $intake->create(array_map('get_object_vars', JsonPayload::objects($message->getBody())));
-                break;
-            } catch (ValidationException) {
-                $message->reject(false);
+        try {
+            $intake->create(array_map('get_object_vars', JsonPayload::objects($message->getBody())));
+        } catch (ValidationException) {
+            $message->reject(false);
 
-                return;
-            } catch (Throwable $error) {
-                $delay = self::RETRY_DELAYS[$attempt] ?? null;
-                $sqlstate = $error instanceof PDOException ? ($error->errorInfo[0] ?? $error->getCode()) : null;
-                if ($delay === null || ! preg_match('/\A(?:(?:08|40|53)[0-9A-Z]{3}|57P0[123])\z/', (string) $sqlstate)) {
-                    logger()->error('RabbitMQ intake failed. Delivery will be moved to the failed queue.', [
-                        'error_class' => $error::class, 'sqlstate' => $sqlstate, 'attempt' => $attempt + 1,
-                    ]);
-                    $properties = array_intersect_key($message->get_properties(), array_flip([
-                        'content_type', 'content_encoding', 'message_id', 'correlation_id',
-                    ]));
-                    $this->publishConfirmed($connection, '', $failedQueue, new AMQPMessage($message->getBody(), $properties + [
-                        'delivery_mode' => AMQPMessage::DELIVERY_MODE_PERSISTENT,
-                        'application_headers' => new AMQPTable(['signal-intake-attempts' => $attempt + 1]),
-                    ]));
-                    break;
-                }
+            return;
+        } catch (Throwable $error) {
+            $headers = $message->has('application_headers') ? $message->get('application_headers')->getNativeData() : [];
+            $previous = $headers[self::ATTEMPTS_HEADER] ?? 0;
+            $previous = is_int($previous) ? max(0, min(count($retryQueues), $previous)) : 0;
+            $sqlstate = $error instanceof PDOException ? ($error->errorInfo[0] ?? $error->getCode()) : null;
+            $retryQueue = $retryQueues[$previous] ?? null;
+            if ($retryQueue !== null && preg_match('/\A(?:(?:08|40|53)[0-9A-Z]{3}|57P0[123])\z/', (string) $sqlstate)) {
                 logger()->warning('RabbitMQ intake retry scheduled.', [
-                    'sqlstate' => $sqlstate, 'attempt' => $attempt + 1, 'delay_seconds' => $delay,
+                    'sqlstate' => $sqlstate, 'attempt' => $previous + 1, 'delay_seconds' => self::RETRY_DELAYS[$previous],
                 ]);
-                $connection->checkHeartBeat();
-                sleep($delay);
-                $connection->checkHeartBeat();
+                $queue = $retryQueue;
+            } else {
+                logger()->error('RabbitMQ intake failed. Delivery will be moved to the failed queue.', [
+                    'error_class' => $error::class, 'sqlstate' => $sqlstate, 'attempt' => $previous + 1,
+                ]);
+                $queue = $failedQueue;
+            }
+            $properties = array_intersect_key($message->get_properties(), array_flip([
+                'content_type', 'content_encoding', 'message_id', 'correlation_id',
+            ]));
+            try {
+                $this->publishConfirmed($connection, '', $queue, new AMQPMessage($message->getBody(), $properties + [
+                    'delivery_mode' => AMQPMessage::DELIVERY_MODE_PERSISTENT,
+                    'application_headers' => new AMQPTable([self::ATTEMPTS_HEADER => $previous + 1]),
+                ]));
+            } catch (AMQPTimeoutException) {
+                // Only the consumer's idle wait may time out without closing the connection.
+                throw new DeliveryFailure('broker_not_confirmed', uncertain: true);
             }
         }
 

@@ -2,6 +2,8 @@
 
 use App\Admin\AdminAccounts;
 use App\Http\AdminAccess;
+use App\Http\AdminController;
+use App\Notifications\AdminTransfer;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Http\Request;
 use Illuminate\Session\ArraySessionHandler;
@@ -99,8 +101,33 @@ try {
     if ($entries !== ['create', 'update', 'update', 'update', 'update']) {
         throw new RuntimeException('The audit journal did not match committed actions.');
     }
+
+    $admin = $sessionRequest();
+    if (! $accounts->authenticate($admin, 'test-admin', 'personal-test-password')) {
+        throw new RuntimeException('Administrative login failed.');
+    }
+    $recipient = DB::table('recipients')->insertGetId([
+        'phone' => 'review-fixture', 'email' => 'old@example.invalid',
+        'applicationFirebaseToken' => 'test-token', 'createdAt' => now(), 'updatedAt' => now(),
+    ]);
+    $controller = $app->make(AdminController::class);
+    $transfer = $app->make(AdminTransfer::class);
+    foreach ([
+        [['name' => 'Updated'], 'old@example.invalid'],
+        [['email' => null], null],
+        [['email' => 'updated@example.invalid'], 'updated@example.invalid'],
+        [['email' => ''], null],
+    ] as [$fields, $expected]) {
+        $form = Request::create('/admin/recipient/'.$recipient, 'POST', ['fields' => $fields + ['applicationFirebaseToken' => null]]);
+        $form->setLaravelSession($admin->session());
+        $guard->handle($form, fn (Request $request) => $controller->save($request, $transfer, 'recipient', (string) $recipient), 'write');
+        $row = DB::table('recipients')->find($recipient);
+        if ($row->email !== $expected || $row->applicationFirebaseToken !== 'test-token') {
+            throw new RuntimeException('Saving the recipient form did not handle the email or hidden token correctly.');
+        }
+    }
 } finally {
     DB::rollBack();
 }
 
-echo "Administrative accounts, permissions, revocation and audit checks passed.\n";
+echo "Administrative accounts, permissions, revocation, audit and recipient form checks passed.\n";

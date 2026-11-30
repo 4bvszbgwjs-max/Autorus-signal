@@ -8,6 +8,7 @@ image="${1:-homer-octane:local}"
 unset APP_ENV APP_KEY APP_URL HOMER_IMAGE HOMER_HTTP_PORT HOMER_API_TOKEN HOMER_ADMIN_PASSWORD_HASH HOMER_PURGE_EXPIRED
 unset POSTGRES_PASSWORD RABBITMQ_PASSWORD RMQ_CREATE_MESSAGE_EXCHANGE HOMER_PROVIDER_HTTP_HOSTS
 unset HOMER_CALLBACK_API_TOKEN HOMER_PROVIDER_SMTP_RELAYS HOMER_PROVIDER_AMQP_BROKERS
+unset HOMER_PROVIDER_AMQP_ALLOW_INTAKE_BROKER HOMER_METRICS_CACHE_SECONDS
 env_file="$(mktemp)"
 host_fixtures="$(mktemp)"
 chmod 600 "$env_file"
@@ -34,6 +35,7 @@ trap cleanup EXIT
     printf 'RABBITMQ_PASSWORD=%s\n' "$(openssl rand -hex 24)"
     printf 'HOMER_API_TOKEN=%s\n' "$(openssl rand -hex 32)"
     printf 'HOMER_CALLBACK_API_TOKEN=%s\n' "$(openssl rand -hex 32)"
+    printf 'HOMER_PROVIDER_AMQP_ALLOW_INTAKE_BROKER=true\n'
 } > "$env_file"
 
 # Resolver fixtures for HTTP fakes. No connection is made to the public test address.

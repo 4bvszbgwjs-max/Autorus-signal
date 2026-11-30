@@ -65,6 +65,10 @@ final class NotificationRecords
         return DB::transaction(function () use ($data, $id): array {
             $now = now();
             if ($id === null) {
+                $parent = isset($data['message']) ? (int) $data['message'] : null;
+                if ($parent !== null) {
+                    $this->lockMessages([$parent], $parent);
+                }
                 $id = Resource::Sending->query()->insertGetId($data + [
                     'uuid' => '',
                     'expire' => $now->copy()->addDay(),
@@ -72,11 +76,32 @@ final class NotificationRecords
                     'createdAt' => $now,
                     'updatedAt' => $now,
                 ]);
+                if ($parent !== null && ! ($data['isDeleted'] ?? false)) {
+                    DeliverSendings::refreshMessages([$parent]);
+                }
             } else {
                 $query = Resource::Sending->query()->where('id', $id);
+                $affectsStatus = array_intersect_key($data, array_flip(['message', 'isDeleted', 'status'])) !== [];
+                if ($affectsStatus) {
+                    $previous = (clone $query)->first(['message']) ?? abort(404);
+                    $nextParent = array_key_exists('message', $data) ? $data['message'] : $previous->message;
+                    $nextParent = $nextParent === null ? null : (int) $nextParent;
+                    // Follow the same parent-before-sending lock order as delivery, callbacks and deletion.
+                    $parentIds = array_filter([$previous->message, $nextParent], static fn ($parent) => $parent !== null);
+                    $parents = $this->lockMessages($parentIds, $nextParent);
+                }
                 $row = (clone $query)->lockForUpdate()->first() ?? abort(404);
                 abort_if($row->claimedAt !== null, 409);
+                if ($affectsStatus) {
+                    // The sending may have been reassigned while waiting for the parent locks.
+                    abort_if($row->message !== $previous->message, 409);
+                }
                 $query->update([...$data, 'updatedAt' => $now]);
+                if ($affectsStatus && ($nextParent !== $row->message
+                    || (array_key_exists('isDeleted', $data) && (bool) $data['isDeleted'] !== $row->isDeleted)
+                    || (isset($data['status']) && (int) $data['status'] !== $row->status))) {
+                    DeliverSendings::refreshMessages($parents->all());
+                }
             }
 
             return Resource::Sending->serialize(Resource::Sending->query()->where('id', $id)->first());
@@ -85,15 +110,34 @@ final class NotificationRecords
 
     public function delete(Resource $resource, int $id): void
     {
-        DB::transaction(function () use ($resource, $id): void {
-            $query = $resource->query()->where('id', $id);
-            $row = (clone $query)->lockForUpdate()->first() ?? abort(404);
-            if ($resource === Resource::Message) {
-                $this->lockIdleSendings(Resource::Sending->query()->where('message', $id));
-            } else {
-                abort_if($row->claimedAt !== null, 409);
-            }
+        $query = $resource->query()->where('id', $id);
+        if ($resource === Resource::Sending) {
+            $this->deleteSendings($query, mustExist: true);
+
+            return;
+        }
+
+        DB::transaction(function () use ($query, $id): void {
+            abort_if((clone $query)->lockForUpdate()->first() === null, 404);
+            $this->lockIdleSendings(Resource::Sending->query()->where('message', $id));
             $query->delete();
+        }, 3);
+    }
+
+    public function deleteSendings(Builder $sendings, bool $mustExist = false): void
+    {
+        DB::transaction(function () use ($sendings, $mustExist): void {
+            // Lock parents before sendings, in the same order as callbacks and delivery.
+            $parentIds = (clone $sendings)->whereNotNull('message')->distinct()->pluck('message');
+            $lockedParents = $this->lockMessages($parentIds->all())->flip();
+            $locked = $this->lockIdleSendings($sendings);
+            abort_if($mustExist && $locked->isEmpty(), 404);
+            abort_if($locked->contains(
+                fn (object $sending) => $sending->message !== null && ! $lockedParents->has($sending->message),
+            ), 409);
+            Resource::Sending->query()->whereIntegerInRaw('id', $locked->pluck('id'))->delete();
+
+            DeliverSendings::refreshMessages($locked->pluck('message')->filter()->unique()->values()->all());
         }, 3);
     }
 
@@ -103,5 +147,15 @@ final class NotificationRecords
         abort_if($sendings->contains(fn (object $sending) => $sending->claimedAt !== null), 409);
 
         return $sendings;
+    }
+
+    private function lockMessages(array $ids, ?int $requiredId = null): Collection
+    {
+        $parents = Resource::Message->query()->whereIntegerInRaw('id', $ids)->orderBy('id')->lockForUpdate()->pluck('id');
+        if ($requiredId !== null && ! $parents->containsStrict($requiredId)) {
+            throw ValidationException::withMessages(['message' => 'The selected message is invalid.']);
+        }
+
+        return $parents;
     }
 }

@@ -94,7 +94,7 @@ final class Directory
             $target = $resource->query()->where($resource->key(), $key);
             abort_if((clone $target)->lockForUpdate()->first() === null, 404);
             if ($resource === Resource::Channel) {
-                $records->lockIdleSendings(Resource::Sending->query()->where('channel', $key));
+                $records->deleteSendings(Resource::Sending->query()->where('channel', $key));
             }
             $target->delete();
         }, 3);

@@ -25,3 +25,6 @@ jobs:
       - name: Verify Compose startup and delivery
         working-directory: laravel
         run: bash tests/smoke-compose.sh homer-octane:ci
+      - name: Verify SMTP failover with STARTTLS
+        working-directory: laravel
+        run: bash tests/smtp-starttls-regression.sh homer-octane:ci
