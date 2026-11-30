@@ -2,10 +2,12 @@
 
 return [
     'brand' => 'Авторусь Сигнал',
+    'message_types' => [0 => 'Сервисное', 1 => 'Заказы', 2 => 'Акции'],
     'statuses' => ['Новое', 'Готово', 'Отправляется', 'Отправлено', 'Не отправлено', 'Не доставлено', 'Просрочено', 'Доставлено', 'Прочитано'],
     'resources' => [
         'recipient' => ['title' => 'Получатели', 'columns' => ['phone', 'name', 'email', 'isSubscribe'], 'fields' => [
             'phone' => ['Телефон', 'text'], 'name' => ['Имя', 'text'], 'email' => ['Электронная почта', 'text'],
+            'telegramChatId' => ['Идентификатор чата Telegram', 'text'],
             'applicationFirebaseToken' => ['Токен Firebase', 'secret'], 'isSubscribe' => ['Подписан', 'bool'],
             'isConfirmed' => ['Почта подтверждена', 'bool'], 'isPhoneConfirmed' => ['Телефон подтверждён', 'bool'],
         ]],
@@ -31,9 +33,10 @@ return [
             'content' => ['Содержание', 'area'], 'mustBeSend' => ['Отправить не ранее', 'text'], 'expire' => ['Истекает', 'text'],
             'deliveryError' => ['Код ошибки', 'readonly'], 'attempts' => ['Попытки', 'readonly'], 'retryAt' => ['Следующая попытка', 'readonly'],
         ]],
-        'eventlog' => ['title' => 'Журнал событий', 'columns' => ['timestamp', 'event', 'initiator', 'tracing'], 'fields' => [
+        'eventlog' => ['title' => 'Журнал событий', 'columns' => ['timestamp', 'event', 'initiator', 'level', 'tracing'], 'fields' => [
             'timestamp' => ['Дата', 'readonly'], 'event' => ['Событие', 'readonly'], 'initiator' => ['Источник', 'readonly'],
             'tracing' => ['Сведения', 'readonly'],
+            'level' => ['Уровень', 'readonly'],
         ]],
     ],
 ];

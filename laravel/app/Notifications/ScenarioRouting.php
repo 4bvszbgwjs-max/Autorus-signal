@@ -12,7 +12,7 @@ final class ScenarioRouting
         'smsIdgtl' => 'phone',
         'emailRetailRocket' => 'email',
         'pushFirebase' => 'applicationFirebaseToken',
-        'telegram' => 'phone',
+        'telegram' => 'telegramChatId',
     ];
 
     public function selectChannels(array $first, array $every, ?object $recipient, Collection $available, array $metadata): array

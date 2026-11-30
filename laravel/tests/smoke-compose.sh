@@ -8,7 +8,9 @@ image="${1:-homer-octane:local}"
 unset APP_ENV APP_KEY APP_URL HOMER_IMAGE HOMER_HTTP_PORT HOMER_API_TOKEN HOMER_ADMIN_PASSWORD_HASH HOMER_PURGE_EXPIRED
 unset POSTGRES_PASSWORD RABBITMQ_PASSWORD RMQ_CREATE_MESSAGE_EXCHANGE HOMER_PROVIDER_HTTP_HOSTS
 unset HOMER_CALLBACK_API_TOKEN HOMER_PROVIDER_SMTP_RELAYS HOMER_PROVIDER_AMQP_BROKERS
-unset HOMER_PROVIDER_AMQP_ALLOW_INTAKE_BROKER HOMER_METRICS_CACHE_SECONDS
+unset HOMER_PROVIDER_AMQP_ALLOW_INTAKE_BROKER HOMER_METRICS_CACHE_SECONDS HOMER_METRICS_TOKEN
+unset DB_HOST DB_PORT DB_SSLMODE DB_SSLROOTCERT SESSION_DRIVER CACHE_STORE HOMER_API_RATE_LIMIT HOMER_CALLBACK_RATE_LIMIT
+unset HOMER_UNAUTHENTICATED_RATE_LIMIT HOMER_TRUSTED_PROXIES
 env_file="$(mktemp)"
 host_fixtures="$(mktemp)"
 chmod 600 "$env_file"
@@ -36,6 +38,9 @@ trap cleanup EXIT
     printf 'HOMER_API_TOKEN=%s\n' "$(openssl rand -hex 32)"
     printf 'HOMER_CALLBACK_API_TOKEN=%s\n' "$(openssl rand -hex 32)"
     printf 'HOMER_PROVIDER_AMQP_ALLOW_INTAKE_BROKER=true\n'
+    if [[ ${HOMER_TEST_SHARED_STATE:-false} == true ]]; then
+        printf 'SESSION_DRIVER=database\nCACHE_STORE=database\n'
+    fi
 } > "$env_file"
 
 # Resolver fixtures for HTTP fakes. No connection is made to the public test address.
@@ -56,6 +61,11 @@ YAML
 for service in web consumer scheduler; do
     test "$("${compose[@]}" exec -T "$service" id -u)" = 10001
 done
+ssl_mode='require "vendor/autoload.php"; echo (require "config/database.php")["connections"]["pgsql"]["sslmode"];'
+test "$("${compose[@]}" exec -T web php -r "$ssl_mode")" = disable
+test "$("${compose[@]}" exec -T -e DB_HOST=external-db.example.invalid web php -r "$ssl_mode")" = require
+test "$("${compose[@]}" exec -T -e DB_HOST=external-db.example.invalid -e DB_SSLMODE=verify-full web php -r "$ssl_mode")" = verify-full
+printf 'Bundled PostgreSQL remains available locally and external PostgreSQL defaults to required TLS.\n'
 "${compose[@]}" exec -T web php tests/delivery-regression.php
 "${compose[@]}" exec -T web php tests/admin-transfer-regression.php
 "${compose[@]}" exec -T web php tests/admin-access-regression.php
@@ -69,3 +79,8 @@ test "$ready_status" = 503
 "${compose[@]}" up -d --wait --wait-timeout 60 postgres
 "${compose[@]}" exec -T web curl -fsS --max-time 10 -o /dev/null http://127.0.0.1:8000/ready
 printf 'Readiness returns 503 during a database outage and recovers after restart.\n'
+
+# Verify rollback and re-application of the release migrations on disposable data.
+"${compose[@]}" stop consumer scheduler
+"${compose[@]}" exec -T web php artisan migrate:rollback --step=4 --force --no-interaction
+"${compose[@]}" exec -T web php artisan migrate --force --no-interaction

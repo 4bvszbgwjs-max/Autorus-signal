@@ -7,6 +7,7 @@ use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
+use Ramsey\Uuid\Uuid;
 use Symfony\Component\Mailer\Exception\TransportExceptionInterface;
 use Symfony\Component\Mailer\Mailer;
 use Symfony\Component\Mailer\Transport\Smtp\EsmtpTransport;
@@ -42,9 +43,13 @@ final class Providers
 
     private function notices(array $config, object $sending, ?object $message, string $fallback): string
     {
-        $id = $message->uuid ?? $fallback;
+        $perSending = filter_var($config['useSendingUuid'] ?? false, FILTER_VALIDATE_BOOLEAN);
+        $id = $perSending
+            ? Uuid::uuid5(Uuid::NAMESPACE_URL, 'autorus-signal/sending/'.$sending->id.':'.$sending->createdAt)->toString()
+            : ($message->uuid ?? $fallback);
         $payload = [[
             'uuid' => $id,
+            ...($perSending && $message !== null ? ['messageUuid' => $message->uuid] : []),
             'subject' => $sending->subject,
             'content' => $sending->content,
             'recipientId' => $message->recipientId ?? $sending->destination,
@@ -168,6 +173,11 @@ final class Providers
 
     private function firebase(array $config, object $sending, string $fallback): mixed
     {
+        $score = $config['score'] ?? '3x1';
+        $clickAction = $config['clickAction'] ?? 'arus_notification';
+        if (! is_string($score) || ! is_string($clickAction)) {
+            throw new DeliveryFailure('invalid_firebase_configuration');
+        }
         if (isset($config['serviceAccount'])) {
             $account = $config['serviceAccount'];
             if (! is_array($account)) {
@@ -179,8 +189,8 @@ final class Providers
                 'message' => [
                     'token' => $sending->destination,
                     'notification' => ['title' => $sending->subject, 'body' => $sending->content ?? ''],
-                    'data' => ['score' => '3x1'],
-                    'android' => ['ttl' => '3600s', 'priority' => 'HIGH', 'notification' => ['click_action' => 'arus_notification']],
+                    'data' => ['score' => $score],
+                    'android' => ['ttl' => '3600s', 'priority' => 'HIGH', 'notification' => ['click_action' => $clickAction]],
                 ],
             ], 'post')->json();
 
@@ -192,8 +202,8 @@ final class Providers
             'to' => $sending->destination,
             'priority' => 10,
             'time_to_live' => 3600,
-            'data' => ['score' => '3x1', 'title' => $sending->subject, 'body' => $sending->content],
-            'notification' => ['title' => $sending->subject, 'body' => $sending->content, 'sound' => 'default', 'click_action' => 'arus_notification'],
+            'data' => ['score' => $score, 'title' => $sending->subject, 'body' => $sending->content],
+            'notification' => ['title' => $sending->subject, 'body' => $sending->content, 'sound' => 'default', 'click_action' => $clickAction],
         ], 'post')->json();
         if (! is_array($response)) {
             throw new DeliveryFailure('firebase_result_unknown', uncertain: true);

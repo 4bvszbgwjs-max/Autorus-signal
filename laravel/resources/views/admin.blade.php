@@ -17,7 +17,7 @@
 @php
     $sections = config('homer_admin.resources');
     $statuses = config('homer_admin.statuses');
-    $types = [0 => 'Сервисное', 1 => 'Заказы', 2 => 'Акции'];
+    $types = config('homer_admin.message_types');
     $providers = ['notices'=>'Notices', 'builtinEmail'=>'SMTP', 'smsIdgtl'=>'IDGTL', 'emailRetailRocket'=>'Retail Rocket', 'pushFirebase'=>'Firebase', 'telegram'=>'Telegram'];
     $display = fn ($field, $value) => match ($field) {
         'status' => $statuses[$value] ?? '—',
@@ -169,7 +169,9 @@
                     </table>
                 </div>
                 <footer class="pagination">
-                    <span>Страница {{ $rows->currentPage() }} из {{ $rows->lastPage() }}</span>
+                    @if ($resource !== App\Notifications\Resource::EventLog)
+                        <span>Страница {{ $rows->currentPage() }} из {{ $rows->lastPage() }}</span>
+                    @endif
                     @if ($rows->previousPageUrl()) <a href="{{ $rows->previousPageUrl() }}">Назад</a> @endif
                     @if ($rows->nextPageUrl()) <a href="{{ $rows->nextPageUrl() }}">Далее</a> @endif
                 </footer>
@@ -226,9 +228,9 @@
                         <button class="button primary" type="submit">Сохранить</button>
                     </form>
                     @if ($key !== null)
-                        <form class="delete" method="post" action="{{ route('admin.delete', [...$params, 'key'=>$key]) }}" onsubmit="return confirm('Удалить запись?')">
+                        <form class="delete" method="post" action="{{ route('admin.delete', [...$params, 'key'=>$key]) }}" onsubmit="return confirm('{{ $resource === App\Notifications\Resource::Channel ? 'Отключить канал? История отправок сохранится. Отправки в обработке могут завершиться.' : 'Удалить запись?' }}')">
                             @csrf
-                            <button class="button danger" type="submit">Удалить</button>
+                            <button class="button danger" type="submit">{{ $resource === App\Notifications\Resource::Channel ? 'Отключить канал' : 'Удалить' }}</button>
                         </form>
                     @endif
                 @endif

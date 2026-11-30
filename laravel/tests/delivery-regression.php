@@ -53,6 +53,92 @@ $createChannel = function (string $sender = 'smsIdgtl') use ($request): string {
 };
 
 $cases = [
+    'payload limits and independent API throttles' => function () use ($request, $kernel, $token, $callbackToken): void {
+        $request('POST', 'message', ['content' => str_repeat('я', 131073)], 400);
+        $request('POST', 'message', ['metadata' => ['data' => str_repeat('a', 4 * 1024 * 1024)]], 413);
+        $send = function (string $method, string $path, string $token, string $body = '', string $forwardedFor = '198.51.100.1') use ($kernel): int {
+            return $kernel->handle(Request::create('/api/v1/'.$path, $method, server: [
+                'REMOTE_ADDR' => '192.0.2.128', 'HTTP_AUTHORIZATION' => 'Bearer '.$token,
+                'HTTP_X_FORWARDED_FOR' => $forwardedFor,
+                'HTTP_ACCEPT' => 'application/json', 'CONTENT_TYPE' => 'application/json',
+            ], content: $body))->getStatusCode();
+        };
+        $settings = ['homer.rate_limit_api', 'homer.rate_limit_callback', 'homer.rate_limit_unauthenticated', 'trustedproxy.proxies'];
+        $previous = config()->getMany($settings);
+        config(array_combine($settings, [1, 1, 1, []]));
+        try {
+            if ($send('GET', 'channel', 'invalid') !== 401
+                || $send('GET', 'channel', 'another-invalid', forwardedFor: '198.51.100.2') !== 429
+                || $send('GET', 'channel', $token) !== 200
+                || $send('GET', 'channel', $token, forwardedFor: '198.51.100.2') !== 429
+                || $send('PATCH', 'sending/status', $callbackToken, '[]') !== 200
+                || $send('PATCH', 'sending/status', $callbackToken, '[]') !== 429) {
+                throw new RuntimeException('Authenticated and rejected requests did not use independent limits.');
+            }
+            config(['trustedproxy.proxies' => ['192.0.2.0/24']]);
+            if ($send('GET', 'channel', $token) !== 200 || $send('GET', 'channel', $token) !== 429
+                || $send('GET', 'channel', $token, forwardedFor: '198.51.100.2') !== 200) {
+                throw new RuntimeException('Clients behind a trusted proxy did not get independent limits.');
+            }
+        } finally {
+            config($previous);
+        }
+    },
+    'metrics token protects live delivery statistics when configured' => function () use ($kernel): void {
+        config(['homer.metrics_token' => 'monitor-fixture']);
+        try {
+            $anonymous = $kernel->handle(Request::create('/metrics'));
+            $authorized = $kernel->handle(Request::create('/metrics', server: ['HTTP_AUTHORIZATION' => 'Bearer monitor-fixture']));
+            if ($anonymous->getStatusCode() !== 401 || $anonymous->headers->get('WWW-Authenticate') !== 'Bearer'
+                || $authorized->getStatusCode() !== 200) {
+                throw new RuntimeException('The configured token did not protect metrics.');
+            }
+        } finally {
+            config(['homer.metrics_token' => null]);
+        }
+    },
+    'message intake batches inserts and reports duplicate events' => function () use ($request): void {
+        $rows = array_map(fn (int $i) => ['eventId' => 'bulk.review.'.$i, 'subject' => 'Fixture'], range(1, 501));
+        DB::flushQueryLog();
+        DB::enableQueryLog();
+        try {
+            $response = $request('POST', 'message', [...$rows, $rows[0]], 200);
+            $inserts = collect(DB::getQueryLog())->pluck('query')->filter(fn ($sql) => str_starts_with($sql, 'insert into messages'))->count();
+        } finally {
+            DB::disableQueryLog();
+            DB::flushQueryLog();
+        }
+        if ($inserts !== 3 || array_column($response['data'], 'eventId') !== array_column($rows, 'eventId')
+            || $response['meta'] !== ['submitted' => 502, 'created' => 501, 'duplicates' => 1]) {
+            throw new RuntimeException('Batched intake changed ordering, deduplication, or insert count.');
+        }
+        $request('POST', 'message', [
+            ['eventId' => 'bulk-rollback'],
+            ['eventId' => 'bulk-conflict', 'uuid' => $response['data'][0]['uuid']],
+        ], 400);
+        if (DB::table('messages')->where('eventId', 'bulk-rollback')->exists()) {
+            throw new RuntimeException('An invalid UUID did not roll back earlier inserts.');
+        }
+    },
+    'Telegram routing uses a chat ID and event log includes level' => function () use ($app, $request, $createChannel): void {
+        $telegram = $createChannel('telegram');
+        $request('POST', 'recipient', ['phone' => 'test-telegram-phone'], 201);
+        $first = $request('POST', 'message', ['recipientId' => 'test-telegram-phone', 'channels' => [$telegram]], 200)['data'][0];
+        $app->make(PrepareSendings::class)->batch(100);
+        $recipient = $request('GET', 'recipient?phone=test-telegram-phone', [], 200)['data'][0];
+        $request('PATCH', 'recipient/'.$recipient['id'], ['telegramChatId' => '-100123456789'], 200);
+        $second = $request('POST', 'message', ['recipientId' => 'test-telegram-phone', 'channels' => [$telegram]], 200)['data'][0];
+        $app->make(PrepareSendings::class)->batch(100);
+        if (DB::table('sendings')->where('message', $first['id'])->exists()
+            || DB::table('sendings')->where('message', $second['id'])->value('destination') !== '-100123456789') {
+            throw new RuntimeException('Telegram routing used the phone or ignored the chat ID.');
+        }
+        DB::table('eventlog')->insert(['timestamp' => now(), 'initiator' => 'fixture', 'event' => 'synthetic', 'level' => 40]);
+        $entries = $request('GET', 'eventlog?level=40', [], 200)['data'];
+        if (count($entries) !== 1 || $entries[0]['level'] !== 40) {
+            throw new RuntimeException('The filtered event log omitted its level.');
+        }
+    },
     'channel and recipient credentials' => function () use ($request): void {
         $channel = 'review-'.Str::lower(Str::random(10));
         $createdChannel = $request('POST', 'channel', [
@@ -137,7 +223,8 @@ $cases = [
         DB::enableQueryLog();
         try {
             $response = $request('PATCH', 'recipient/bulk/upsert', $rows, 200);
-            $queries = DB::getQueryLog();
+            $queries = array_values(array_filter(DB::getQueryLog(),
+                fn (array $query) => str_starts_with(strtolower($query['query']), 'insert into "recipients"')));
         } finally {
             DB::disableQueryLog();
             DB::flushQueryLog();
@@ -175,7 +262,7 @@ $cases = [
             throw new RuntimeException('A rejected status mutation changed persisted data.');
         }
     },
-    'provider callbacks, aggregate statuses and cascade' => function () use ($request, $createChannel): void {
+    'provider callbacks, aggregate statuses and channel history' => function () use ($request, $createChannel): void {
         $channel = $createChannel();
         $message = $request('POST', 'message', ['recipientId' => 'synthetic-recipient'], 200)['data'][0];
         DB::table('messages')->where('id', $message['id'])->update(['status' => 1]);
@@ -191,7 +278,8 @@ $cases = [
         (clone $row)->update(['status' => 2, 'claimedAt' => now()]);
 
         $request('PATCH', 'sending/status', ['uuid' => $providerId, 'status' => 'delivered'], 409);
-        $request('DELETE', 'channel/'.$channel, [], 409);
+        $request('DELETE', 'channel/'.$channel, [], 204);
+        $request('PATCH', 'channel/'.$channel, ['isDeleted' => false], 200);
         $request('PATCH', 'message/'.$message['id'], ['isDeleted' => true], 409);
         if ((int) (clone $row)->value('status') !== 2 || (clone $row)->value('claimedAt') === null) {
             throw new RuntimeException('A provider callback changed a sending held by the worker.');
@@ -255,8 +343,20 @@ $cases = [
                 throw new RuntimeException('A successful channel masked a failed or expired channel.');
             }
         }
+        (clone $row)->update(['status' => 8]);
         $request('DELETE', 'channel/'.$channel, [], 204);
-        $request('GET', 'sending/'.$sending['id'], [], 404);
+        if ($request('GET', 'sending/'.$sending['id'], [], 200)['data']['status'] !== 8
+            || ! $request('GET', 'channel/'.$channel, [], 200)['data']['isDeleted']) {
+            throw new RuntimeException('Disabling a channel altered archived delivery history.');
+        }
+        try {
+            DB::transaction(fn () => DB::table('channels')->where('code', $channel)->delete());
+            throw new RuntimeException('The database allowed physical deletion of a channel with history.');
+        } catch (\Illuminate\Database\QueryException $error) {
+            if (($error->errorInfo[0] ?? null) !== '23503') {
+                throw $error;
+            }
+        }
     },
     'deleting sendings refreshes the parent' => function () use ($request, $createChannel): void {
         $failedChannel = $createChannel();
@@ -273,14 +373,6 @@ $cases = [
         $request('DELETE', 'sending/'.$failed['id'], [], 404);
         if (DB::table('messages')->where('id', $id)->value('status') !== 3) {
             throw new RuntimeException('Removing a failed sending did not reveal the remaining successful sending.');
-        }
-
-        $failed = $request('POST', 'sending', $child + ['channel' => $failedChannel], 201)['data'];
-        DB::table('sendings')->where('id', $failed['id'])->update(['status' => 4]);
-        DB::table('messages')->where('id', $id)->update(['status' => 4]);
-        $request('DELETE', 'channel/'.$failedChannel, [], 204);
-        if (DB::table('messages')->where('id', $id)->value('status') !== 3) {
-            throw new RuntimeException('Deleting a channel did not refresh the status of affected notifications.');
         }
 
         DB::table('sendings')->where('id', $sent['id'])->update(['claimedAt' => now()]);
@@ -418,7 +510,7 @@ $cases = [
         try {
             $response = $request('PATCH', 'sending/status', $payload, 200);
             $writes = collect(DB::getQueryLog())->pluck('query')->filter(
-                fn (string $sql) => str_starts_with(strtolower($sql), 'update '),
+                fn (string $sql) => preg_match('/^update (sendings |"messages" )/i', $sql) === 1,
             )->values();
         } finally {
             DB::disableQueryLog();
@@ -606,6 +698,7 @@ $cases = [
         $sms = 'https://public.provider.invalid/sms';
         $push = 'https://public.provider.invalid/push';
         $retail = 'https://public.provider.invalid/retail';
+        $notices = 'https://public.provider.invalid/notices';
         config(['homer.provider_http_hosts' => [
             'public.provider.invalid', 'private.provider.invalid', 'mixed.provider.invalid', 'metadata.provider.invalid',
             'ipv6.provider.invalid', 'multicast.provider.invalid',
@@ -615,9 +708,22 @@ $cases = [
             $sms => Http::response(['items' => [['messageUuid' => 'synthetic-sms']]]),
             $push => Http::response(['results' => [['message_id' => 'synthetic-push']]]),
             $retail.'/*' => Http::response([], 200),
+            $notices => Http::response([], 200),
         ]);
         $providers = $app->make(Providers::class);
         $sample = (object) ['destination' => 'test-address', 'subject' => 'Subject', 'content' => 'Synthetic body'];
+        $message = (object) ['uuid' => (string) Str::uuid(), 'recipientId' => 'synthetic', 'type' => 0, 'tags' => '[]', 'metadata' => '{}'];
+        $first = (object) ((array) $sample + ['id' => 101, 'createdAt' => '2026-01-01 00:00:00']);
+        $second = (object) ((array) $sample + ['id' => 102, 'createdAt' => '2026-01-01 00:00:00']);
+        $noticeConfig = ['url' => $notices, 'useSendingUuid' => true];
+        $firstId = $providers->send('notices', $noticeConfig, $first, $message);
+        if ($providers->send('notices', $noticeConfig, $first, $message) !== $firstId
+            || $providers->send('notices', $noticeConfig, $second, $message) === $firstId
+            || $providers->send('notices', ['url' => $notices], $first, $message) !== $message->uuid
+            || Http::recorded(fn (ProviderRequest $call) => $call->url() === $notices
+                && ($call[0]['uuid'] ?? null) === $firstId && ($call[0]['messageUuid'] ?? null) === $message->uuid)->count() !== 2) {
+            throw new RuntimeException('Notices sending IDs are not stable or broke legacy correlation.');
+        }
         foreach (['smsIdgtl' => $sms, 'pushFirebase' => $push] as $sender => $url) {
             $providers->send($sender, ['url' => $url], $sample, null);
             $providers->send($sender, ['url' => $url, 'method' => 'PUT'], $sample, null);

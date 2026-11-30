@@ -3,7 +3,7 @@ name: Laravel
 on:
   pull_request:
   push:
-    branches: [main, feature/laravel-octane]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -13,17 +13,40 @@ jobs:
   smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      matrix:
+        postgres: [16, 17]
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
       - name: Build the application image
-        working-directory: laravel
-        run: docker build -t homer-octane:ci .
+        uses: docker/build-push-action@v6
+        with:
+          context: laravel
+          load: true
+          tags: homer-octane:ci
+          cache-from: type=gha,scope=signal-pg${{ matrix.postgres }}
+          cache-to: type=gha,mode=max,scope=signal-pg${{ matrix.postgres }}
+      - name: Check PHP syntax
+        run: >-
+          docker run --rm --entrypoint sh homer-octane:ci
+          -c 'find app bootstrap config database public routes tests -name "*.php" -exec php -l {} +'
+      - name: Analyze PHP with PHPStan
+        if: matrix.postgres == 16
+        run: >-
+          docker run --rm --entrypoint sh homer-octane:ci -ec
+          'mkdir /tmp/analysis && cp -R /app/. /tmp/analysis &&
+          cd /tmp/analysis && composer install --prefer-dist --no-interaction --no-scripts &&
+          vendor/bin/phpstan analyse --memory-limit=512M --no-progress'
       - name: Audit locked Composer dependencies
         run: docker run --rm --entrypoint composer homer-octane:ci audit --locked --no-interaction
       - name: Verify Compose startup and delivery
         working-directory: laravel
+        env:
+          HOMER_POSTGRES_IMAGE: postgres:${{ matrix.postgres }}-alpine
+          HOMER_TEST_SHARED_STATE: ${{ matrix.postgres == 17 }}
         run: bash tests/smoke-compose.sh homer-octane:ci
       - name: Verify SMTP failover with STARTTLS
         working-directory: laravel

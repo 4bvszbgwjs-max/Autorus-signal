@@ -5,12 +5,17 @@ use App\Http\AdminController;
 use App\Http\AdminWorkspaceController;
 use App\Http\MetricsController;
 use App\Http\ReadinessController;
+use Illuminate\Foundation\Http\Middleware\ValidateCsrfToken;
+use Illuminate\Session\Middleware\StartSession;
 use Illuminate\Support\Facades\Route;
+use Illuminate\View\Middleware\ShareErrorsFromSession;
 
-Route::get('/ping', fn () => response()->json(['meta' => (object) [], 'data' => []]));
-
-Route::get('/ready', ReadinessController::class);
-Route::get('/metrics', MetricsController::class);
+Route::withoutMiddleware([StartSession::class, ShareErrorsFromSession::class, ValidateCsrfToken::class])->group(function () {
+    Route::get('/ping', fn () => response()->json(['meta' => (object) [], 'data' => []]));
+    Route::get('/ready', ReadinessController::class);
+    Route::get('/metrics', MetricsController::class);
+    Route::get('/openapi', \App\Http\OpenApiController::class);
+});
 
 Route::prefix('admin')->name('admin.')->group(function () {
     Route::get('/', [AdminController::class, 'login'])->name('login');
@@ -42,5 +47,3 @@ Route::prefix('admin')->name('admin.')->group(function () {
     Route::post('/{resource}/{key?}', [AdminController::class, 'save'])
         ->whereIn('resource', $editable)->middleware(AdminAccess::class.':write')->name('save');
 });
-
-Route::get('/openapi', \App\Http\OpenApiController::class);

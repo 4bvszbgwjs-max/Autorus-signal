@@ -76,7 +76,13 @@ final class NotificationController
 
     public function createMessage(Request $request, MessageIntake $intake): JsonResponse
     {
-        return $this->respond($intake->create($this->payload($request)));
+        $payload = $this->payload($request);
+        $created = $intake->create($payload);
+
+        return response()->json([
+            'meta' => ['submitted' => count($payload), 'created' => count($created), 'duplicates' => count($payload) - count($created)],
+            'data' => $created,
+        ]);
     }
 
     public function removeMessages(Request $request, NotificationRecords $records): JsonResponse
@@ -85,8 +91,8 @@ final class NotificationController
         DB::transaction(function () use ($ids, $records): void {
             $messageIds = Resource::Message->query()->whereIn('uuid', $ids)->orderBy('id')->lockForUpdate()->pluck('id');
             $sendings = Resource::Sending->query()->whereIn('message', $messageIds);
-            $lockedIds = $records->lockIdleSendings($sendings)->pluck('id');
-            Resource::Sending->query()->whereIn('id', $lockedIds)->delete();
+            $records->lockIdleSendingsForMessages($sendings);
+            $sendings->delete();
             Resource::Message->query()->whereIn('id', $messageIds)->delete();
         }, 3);
 

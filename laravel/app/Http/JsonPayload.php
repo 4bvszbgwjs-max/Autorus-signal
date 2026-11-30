@@ -7,8 +7,13 @@ use stdClass;
 
 final class JsonPayload
 {
+    public const MAX_BYTES = 4 * 1024 * 1024;
+
     public static function objects(string $body): array
     {
+        if (strlen($body) > self::MAX_BYTES) {
+            throw ValidationException::withMessages(['body' => 'The JSON body may not exceed 4 MiB.']);
+        }
         $decoded = json_decode($body);
         $items = $decoded instanceof stdClass ? [$decoded] : $decoded;
         if (! is_array($items) || collect($items)->contains(fn ($item) => ! $item instanceof stdClass)) {

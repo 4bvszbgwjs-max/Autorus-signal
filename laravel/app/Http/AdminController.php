@@ -60,7 +60,8 @@ final class AdminController
             && is_string($status) && preg_match('/^[0-8]$/D', $status)) {
             $query->where('status', (int) $status);
         }
-        $rows = $query->paginate(25)->withQueryString()->through(fn (object $row) => $this->present($type, $row));
+        $rows = ($type === Resource::EventLog ? $query->cursorPaginate(25) : $query->paginate(25))
+            ->withQueryString()->through(fn (object $row) => $this->present($type, $row));
 
         return view('admin', ['resource' => $type, 'rows' => $rows]);
     }
@@ -210,7 +211,9 @@ final class AdminController
             AdminAccounts::audit($actor->login, 'delete', $type->value, $key, actorId: $actor->id ?? null);
         }, 3);
 
-        return redirect()->route('admin.directory', ['resource' => $resource])->with('status', 'Запись удалена.');
+        $status = $type === Resource::Channel ? 'Канал отключён.' : 'Запись удалена.';
+
+        return redirect()->route('admin.directory', ['resource' => $resource])->with('status', $status);
     }
 
     private function validateKey(Resource $resource, ?string $key): void
@@ -263,7 +266,7 @@ final class AdminController
         $result = [];
         foreach ($schema as $name => [, $type]) {
             $value = $fields[$name] ?? null;
-            if ($resource === Resource::Recipient && $name === 'email' && array_key_exists($name, $fields)
+            if ($resource === Resource::Recipient && in_array($name, ['email', 'telegramChatId'], true) && array_key_exists($name, $fields)
                 && ($value === null || $value === '')) {
                 $result[$name] = null;
 
