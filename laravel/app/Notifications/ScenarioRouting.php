@@ -15,11 +15,12 @@ final class ScenarioRouting
         'telegram' => 'phone',
     ];
 
-    public function selectChannels(array $first, array $every, ?object $recipient, Collection $available): array
+    public function selectChannels(array $first, array $every, ?object $recipient, Collection $available, array $metadata): array
     {
         $chosen = [];
         foreach ($first as $rule) {
-            if ($rule['isActive'] && $available->has($rule['channel']) && $this->matches($rule, $recipient)) {
+            if ($rule['isActive'] && $available->has($rule['channel']) && $this->matches($rule, $recipient)
+                && $this->destination($metadata, $recipient, $rule, $available->get($rule['channel'])) !== null) {
                 $chosen[$rule['channel']] = $rule;
                 break;
             }
@@ -27,7 +28,11 @@ final class ScenarioRouting
 
         foreach ($every as $rule) {
             if ($rule['isActive'] && $available->has($rule['channel']) && $this->matches($rule, $recipient)) {
-                $chosen[$rule['channel']] = $rule;
+                $code = $rule['channel'];
+                if (isset($chosen[$code]) && $this->destination($metadata, $recipient, $rule, $available->get($code)) === null) {
+                    continue;
+                }
+                $chosen[$code] = $rule;
             }
         }
 

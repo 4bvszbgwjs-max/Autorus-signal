@@ -60,10 +60,12 @@ final class ProviderDns
             return ord($binary[0]) < 224 && $ip !== '168.63.129.16';
         }
 
-        // Exclude IPv4-mapped, NAT64, Teredo and 6to4 addresses.
+        // The global unicast prefix excludes IPv4-mapped and NAT64 addresses.
+        // Also exclude Teredo, 6to4 and the RFC 9637 documentation range (3fff::/20).
         return (ord($binary[0]) & 0xe0) === 0x20
             && ! str_starts_with($binary, "\x20\x02")
-            && ! str_starts_with($binary, "\x20\x01\x00\x00");
+            && ! str_starts_with($binary, "\x20\x01\x00\x00")
+            && ! (str_starts_with($binary, "\x3f\xff") && (ord($binary[2]) & 0xf0) === 0);
     }
 
     private function isPrivateAddress(string|false $binary): bool

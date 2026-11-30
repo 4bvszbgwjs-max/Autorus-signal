@@ -96,11 +96,7 @@ final class NotificationController
     public function removeSendings(Request $request, NotificationRecords $records): JsonResponse
     {
         $ids = $this->validatedKeys($request, 'id', 'integer');
-        DB::transaction(function () use ($ids, $records): void {
-            $sendings = Resource::Sending->query()->whereIn('id', $ids);
-            $lockedIds = $records->lockIdleSendings($sendings)->pluck('id');
-            Resource::Sending->query()->whereIn('id', $lockedIds)->delete();
-        }, 3);
+        $records->deleteSendings(Resource::Sending->query()->whereIn('id', $ids));
 
         return $this->respond(true);
     }

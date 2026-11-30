@@ -18,9 +18,11 @@ return [
     'admin_password_hash' => env('HOMER_ADMIN_PASSWORD_HASH'),
     'rabbitmq_url' => env('RMQ_BROKER_URL'),
     'rabbitmq_exchange' => env('RMQ_CREATE_MESSAGE_EXCHANGE'),
+    'metrics_cache_seconds' => max(0, (int) env('HOMER_METRICS_CACHE_SECONDS', 10)),
     'purge_expired' => (bool) env('HOMER_PURGE_EXPIRED', false),
     'provider_smtp_relays' => $parseEndpoints((string) env('HOMER_PROVIDER_SMTP_RELAYS', '')),
     'provider_amqp_brokers' => $parseEndpoints((string) env('HOMER_PROVIDER_AMQP_BROKERS', '')),
+    'provider_amqp_allow_intake_broker' => (bool) env('HOMER_PROVIDER_AMQP_ALLOW_INTAKE_BROKER', false),
     'provider_http_hosts' => [
         'api.telegram.org',
         'fcm.googleapis.com',

@@ -8,6 +8,12 @@ use Throwable;
 
 final class DeliverSendings
 {
+    public const AGGREGATE_STATUS_SQL = <<<'SQL'
+        CASE WHEN summary.earliest IS NULL THEN 4
+             WHEN summary.earliest < 3 THEN greatest(1, summary.earliest)
+             ELSE coalesce(summary.failure, summary.earliest) END
+        SQL;
+
     private const MAX_ATTEMPTS = 4;
 
     public function __construct(private readonly Providers $providers) {}
@@ -88,7 +94,7 @@ final class DeliverSendings
     {
         $now = now();
         $cutoff = $now->copy()->subMinutes(5);
-        $stale = Resource::Sending->query()->where(function ($query) use ($now, $cutoff): void {
+        $stale = Resource::Sending->query()->where('isDeleted', false)->where(function ($query) use ($now, $cutoff): void {
             $query->where(fn ($ready) => $ready->whereIn('status', [0, 1])->where('expire', '<=', $now))
                 ->orWhere(fn ($queued) => $queued->where('status', 2)->where(fn ($claim) => $claim
                     ->where('claimedAt', '<=', $cutoff)
@@ -110,6 +116,7 @@ final class DeliverSendings
                 : Resource::Message->query()->where('id', $sending->message)->lockForUpdate()->value('id');
             $expired = $changes['status'] === 6;
             $query = Resource::Sending->query()->where('id', $sending->id)->where('attempts', $sending->attempts)
+                ->where('message', $sending->message)->where('isDeleted', false)
                 ->whereIn('status', $expired ? [0, 1] : [2]);
             if ($stale) {
                 $query->where($expired ? 'expire' : 'claimedAt', $expired ? $sending->expire : $sending->claimedAt)
@@ -138,15 +145,16 @@ final class DeliverSendings
         }
 
         // Callers lock the parent rows before changing or aggregating their sendings.
-        $summary = Resource::Sending->query()->select('message')->whereIn('message', $ids)
-            ->selectRaw('min(status) as earliest, min(status) filter (where status between 4 and 6) as failure')
-            ->groupBy('message');
-        Resource::Message->query()->joinSub($summary, 'summary', 'messages.id', '=', 'summary.message')
+        $summary = DB::table('messages as parent')->select('parent.id')->whereIntegerInRaw('parent.id', $ids)
+            ->leftJoin('sendings as child', fn ($join) => $join->on('child.message', '=', 'parent.id')->whereRaw('not child."isDeleted"'))
+            ->selectRaw('min(child.status) as earliest, min(child.status) filter (where child.status between 4 and 6) as failure')
+            ->groupBy('parent.id');
+        Resource::Message->query()->joinSub($summary, 'summary', 'messages.id', '=', 'summary.id')
+            // Status 0 is the preparation worker's queue. Only preparation can advance these messages.
+            ->where('messages.status', '<>', 0)
+            ->where(fn ($query) => $query->whereNotNull('summary.earliest')->orWhereNotIn('messages.status', [4, 6]))
             ->updateFrom([
-                'status' => DB::raw(<<<'SQL'
-                    CASE WHEN summary.earliest < 3 THEN greatest(1, summary.earliest)
-                         ELSE coalesce(summary.failure, summary.earliest) END
-                    SQL),
+                'status' => DB::raw(self::AGGREGATE_STATUS_SQL),
                 'updatedAt' => now(),
             ]);
     }

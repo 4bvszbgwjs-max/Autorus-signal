@@ -3,6 +3,7 @@
 namespace App\Http;
 
 use App\Notifications\Resource;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Symfony\Component\HttpFoundation\Response;
 
@@ -11,6 +12,16 @@ final class MetricsController
     private const STATUSES = ['NEW', 'READY', 'QUEUED', 'SENT', 'UNSENT', 'UNDELIVERED', 'EXPIRED', 'DELIVERED', 'ARCHIVED'];
 
     public function __invoke(): Response
+    {
+        $seconds = config('homer.metrics_cache_seconds');
+        $body = $seconds > 0
+            ? Cache::remember('homer:metrics:v1', $seconds, $this->collectMetrics(...))
+            : $this->collectMetrics();
+
+        return response($body, 200, ['Content-Type' => 'text/plain; version=0.0.4; charset=utf-8']);
+    }
+
+    private function collectMetrics(): string
     {
         $sendings = DB::select(<<<'SQL'
             SELECT channels.code AS channel, sendings.status, count(sendings.id) AS total
@@ -31,13 +42,9 @@ final class MetricsController
         $messages = Resource::Message->query()->select('status')->selectRaw('count(*) as total')
             ->groupBy('status')->pluck('total', 'status')->all();
 
-        return response(
-            $this->gauge('homer_messages_statistics', 'Statistics of messages by statuses', 'Status', $this->statusCounts($messages))
+        return $this->gauge('homer_messages_statistics', 'Statistics of messages by statuses', 'Status', $this->statusCounts($messages))
             .$this->gauge('homer_sendings_statistics_status', 'Statistics of sendings by statuses and type of channels', 'Status', $this->statusCounts($statuses))
-            .$this->gauge('homer_sendings_statistics_channel', 'Statistics of sendings by statuses and type of channels', 'Channel', $channels),
-            200,
-            ['Content-Type' => 'text/plain; version=0.0.4; charset=utf-8'],
-        );
+            .$this->gauge('homer_sendings_statistics_channel', 'Statistics of sendings by statuses and type of channels', 'Channel', $channels);
     }
 
     private function statusCounts(array $counts): array

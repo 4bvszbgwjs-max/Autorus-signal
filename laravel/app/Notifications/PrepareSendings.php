@@ -9,8 +9,6 @@ use Illuminate\Support\Facades\DB;
 final class PrepareSendings
 {
     private const NEW = 0;
-    private const READY = 1;
-    private const UNSENT = 4;
     private const EXPIRED = 6;
 
     public function __construct(private readonly ScenarioRouting $routing) {}
@@ -81,13 +79,11 @@ final class PrepareSendings
                 $explicitScenario = $message->scenario_id;
                 $scenario = $explicitScenario === null ? $defaults->get($message->type) : $byUuid->get($explicitScenario);
                 [$first, $every] = $scenarioRules[$scenario?->uuid] ?? [[], []];
-                $rules = $this->routing->selectChannels($first, $every, $recipient, $available);
+                $metadata = (array) json_decode($message->metadata, true, flags: JSON_THROW_ON_ERROR);
+                $rules = $this->routing->selectChannels($first, $every, $recipient, $available, $metadata);
                 $channels = $scenario === null && $explicitScenario === null
                     ? $requestedChannels[$message->id]
                     : array_map('strval', array_keys($rules));
-                $metadata = json_decode($message->metadata, true, flags: JSON_THROW_ON_ERROR);
-                $sendable = false;
-
                 foreach (array_unique($channels) as $code) {
                     $sender = $available->get($code);
                     if ($sender === null) {
@@ -98,7 +94,6 @@ final class PrepareSendings
                     if ($destination === null) {
                         continue;
                     }
-                    $sendable = true;
                     $sendings[] = [
                         'uuid' => '',
                         'message' => $message->id,
@@ -120,7 +115,6 @@ final class PrepareSendings
 
                 $prepared[] = [
                     'id' => $message->id,
-                    'status' => $sendable ? self::READY : self::UNSENT,
                     'channels' => $channels,
                     'scenario_id' => $scenario?->uuid ?? $explicitScenario,
                     'type' => $scenario ? $scenario->messageType : $message->type,
@@ -131,13 +125,19 @@ final class PrepareSendings
                 Resource::Sending->query()->insert($sendings);
             }
 
+            $status = DeliverSendings::AGGREGATE_STATUS_SQL;
             foreach (array_chunk($prepared, 500) as $chunk) {
-                DB::update(<<<'SQL'
+                DB::update(<<<SQL
                     UPDATE messages AS m
-                    SET status = batch.status, channels = batch.channels,
+                    SET status = $status, channels = batch.channels,
                         scenario_id = batch.scenario_id, type = batch.type, "updatedAt" = ?
                     FROM jsonb_to_recordset(CAST(? AS jsonb))
-                        AS batch(id bigint, status smallint, channels jsonb, scenario_id uuid, type smallint)
+                        AS batch(id bigint, channels jsonb, scenario_id uuid, type smallint)
+                    CROSS JOIN LATERAL (
+                        SELECT min(s.status) AS earliest, min(s.status) FILTER (WHERE s.status BETWEEN 4 AND 6) AS failure
+                        FROM sendings AS s
+                        WHERE s.message = batch.id AND NOT s."isDeleted"
+                    ) AS summary
                     WHERE m.id = batch.id
                     SQL, [$now, json_encode($chunk, JSON_THROW_ON_ERROR)]);
             }

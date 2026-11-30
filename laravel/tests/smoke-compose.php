@@ -33,6 +33,7 @@ try {
 
     $original = $api->post('/message', ['subject' => 'Original callback parent'])->throw()->json('data.0.id');
     $replacement = $api->post('/message', ['subject' => 'Replacement callback parent'])->throw()->json('data.0.id');
+    DB::table('messages')->whereIn('id', [$original, $replacement])->update(['status' => 1]);
     $providerId = 'compose-reparent';
     $sending = $api->post('/sending', [
         'channel' => 'compose-notices', 'message' => $original, 'content' => 'Callback race', 'uuid' => $providerId,
@@ -130,6 +131,13 @@ try {
         }
     });
     $rabbit->publish($url, $recoveryExchange, '', ['eventId' => 'retry-intake'], 'retry-intake');
+    $rabbit->publish($url, $recoveryExchange, '', ['eventId' => 'healthy-intake'], 'healthy-intake');
+    $rabbit->consume($intake, $url, $recoveryExchange, once: true);
+    $rabbit->consume($intake, $url, $recoveryExchange, once: true);
+    if ($attempts !== 1 || DB::table('messages')->where('eventId', 'retry-intake')->exists()
+        || DB::table('messages')->where('eventId', 'healthy-intake')->count() !== 1) {
+        throw new RuntimeException('A deferred retry prevented the next delivery from being processed first.');
+    }
     $rabbit->consume($intake, $url, $recoveryExchange, once: true);
     if ($attempts !== 1 || DB::table('messages')->where('eventId', 'retry-intake')->count() !== 1
         || $channel->basic_get($recoveryExchange, true) !== null) {
@@ -139,7 +147,9 @@ try {
     $failures = 10;
     $attempts = 0;
     $rabbit->publish($url, $recoveryExchange, '', ['eventId' => 'failed-intake'], 'failed-intake');
-    $rabbit->consume($intake, $url, $recoveryExchange, once: true);
+    for ($i = 0; $i < 4; $i++) {
+        $rabbit->consume($intake, $url, $recoveryExchange, once: true);
+    }
     $failed = $channel->basic_get($recoveryExchange.'.failed', true);
     if ($attempts !== 4 || $failed === null || $failed->get('message_id') !== 'failed-intake'
         || json_decode($failed->getBody(), true) !== ['eventId' => 'failed-intake']

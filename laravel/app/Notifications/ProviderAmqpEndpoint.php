@@ -14,6 +14,10 @@ final class ProviderAmqpEndpoint
             return $this->dns->addresses($host, $configured[$endpoint]);
         }
 
+        if (! config('homer.provider_amqp_allow_intake_broker')) {
+            throw new DeliveryFailure('amqp_broker_not_allowed');
+        }
+
         $defaultUrl = config('homer.rabbitmq_url');
         $default = is_string($defaultUrl) ? parse_url($defaultUrl) : false;
         $defaultScheme = strtolower($default['scheme'] ?? '');
