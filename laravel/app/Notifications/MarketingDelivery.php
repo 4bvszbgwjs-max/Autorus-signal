@@ -8,7 +8,12 @@ final class MarketingDelivery
 {
     public const TYPE = 2;
 
-    private const PHONE_PATTERN = '^[+]?[0-9][0-9 .()-]*$';
+    public static function requiresConsent(?object $message): bool
+    {
+        return $message?->type === self::TYPE || ($message?->status === NotificationStatus::NEW->value
+            && $message->scenario_id !== null
+            && Resource::Scenario->query()->where('uuid', $message->scenario_id)->where('messageType', self::TYPE)->exists());
+    }
 
     public static function denial(?object $recipient, string $sender, ?string $destination): ?string
     {
@@ -30,8 +35,8 @@ final class MarketingDelivery
     {
         $field = ProviderKind::tryFrom($sender)?->destinationField();
 
-        return $field !== null && Resource::Recipient->query()->where('isSubscribe', false)
-            ->where(DB::raw(self::column($field)), self::normalized($field, $destination))->exists();
+        return $field !== null && DB::table('marketing_opt_out_addresses')->where('field', $field)
+            ->whereRaw('address_key = signal_marketing_address_key(?, ?)', [$field, $destination])->exists();
     }
 
     public static function blockedAddresses(array $recipients): array
@@ -42,15 +47,17 @@ final class MarketingDelivery
             $candidates = [];
             foreach ($recipients as $recipient) {
                 if (is_string($recipient->{$field} ?? null) && $recipient->{$field} !== '') {
-                    $candidates[] = self::normalized($field, $recipient->{$field});
+                    $candidates[] = $recipient->{$field};
                 }
             }
             if ($candidates !== []) {
-                $column = self::column($field);
-                $matches = Resource::Recipient->query()->where('isSubscribe', false)
-                    ->whereIn(DB::raw($column), array_values(array_unique($candidates)))
-                    ->selectRaw("$column AS address")->distinct()->pluck('address')->all();
-                $blocked[$field] = array_fill_keys($matches, true);
+                $matches = DB::select(<<<'SQL'
+                    SELECT candidates.address
+                    FROM jsonb_array_elements_text(CAST(? AS jsonb)) AS candidates(address)
+                    JOIN marketing_opt_out_addresses AS blocked
+                      ON blocked.field = ? AND blocked.address_key = signal_marketing_address_key(blocked.field, candidates.address)
+                    SQL, [json_encode(array_values(array_unique($candidates)), JSON_THROW_ON_ERROR), $field]);
+                $blocked[$field] = array_fill_keys(array_column($matches, 'address'), true);
             }
         }
 
@@ -61,26 +68,6 @@ final class MarketingDelivery
     {
         $field = ProviderKind::tryFrom($sender)?->destinationField();
 
-        return $field !== null && isset($blocked[$field][self::normalized($field, $destination)]);
-    }
-
-    private static function normalized(string $field, string $value): string
-    {
-        return match ($field) {
-            'email' => mb_strtolower(trim($value, ' ')),
-            'telegramChatId' => strtolower($value),
-            'phone' => preg_match('/'.self::PHONE_PATTERN.'/D', trim($value, ' ')) === 1 ? preg_replace('/[^0-9]/', '', $value) : $value,
-            default => $value,
-        };
-    }
-
-    private static function column(string $field): string
-    {
-        return match ($field) {
-            'email' => 'lower(btrim(email))',
-            'telegramChatId' => 'lower("telegramChatId")',
-            'phone' => '(CASE WHEN btrim(phone) ~ \''.self::PHONE_PATTERN.'\' THEN regexp_replace(phone, \'[^0-9]\', \'\', \'g\') ELSE phone END)',
-            'applicationFirebaseToken' => '"applicationFirebaseToken"',
-        };
+        return $field !== null && isset($blocked[$field][$destination]);
     }
 }

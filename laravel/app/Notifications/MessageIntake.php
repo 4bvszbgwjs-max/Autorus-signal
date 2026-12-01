@@ -14,7 +14,7 @@ final class MessageIntake
 {
     public function __construct(private readonly NotificationTemplates $templates) {}
 
-    public function create(array $messages, bool $allowStatus = false): array
+    public function create(array $messages, bool $allowStatus = false, bool $restoreTemplateSnapshot = false): array
     {
         foreach ($messages as $index => $message) {
             self::validateMetadata($message, "messages.$index.metadata");
@@ -26,6 +26,11 @@ final class MessageIntake
             'templateLocale' => ['nullable', 'string', 'max:35', NotificationTemplates::LOCALE],
             'templateVersion' => 'nullable|integer|min:1|max:2147483647',
         ];
+        if ($restoreTemplateSnapshot) {
+            $fields['templateCode'] .= '|required';
+            $fields['templateLocale'][] = 'required';
+            $fields['templateVersion'] .= '|required';
+        }
         if (! $allowStatus) {
             $fields['status'] = 'missing';
         }
@@ -33,9 +38,11 @@ final class MessageIntake
             $rules['messages.*.'.$field] = $rule;
         }
         $validated = Validator::make(['messages' => $messages], $rules)->validate();
+        // Wildcard validation can build sparse rows in field order before their original position.
+        ksort($validated['messages'], SORT_NUMERIC);
 
         try {
-            return DB::transaction(function () use ($validated): array {
+            return DB::transaction(function () use ($validated, $restoreTemplateSnapshot): array {
                 $result = [];
                 $batch = [];
                 $columns = [];
@@ -51,7 +58,9 @@ final class MessageIntake
                         continue;
                     }
                     unset($reserved[$keys[$index]]);
-                    if (isset($message['templateCode'])) {
+                    if ($restoreTemplateSnapshot) {
+                        $message['templateLocale'] = strtolower($message['templateLocale']);
+                    } elseif (isset($message['templateCode'])) {
                         $code = $message['templateCode'];
                         $locale = strtolower($message['templateLocale'] ?? 'ru');
                         $version = isset($message['templateVersion']) ? (int) $message['templateVersion'] : null;

@@ -1,6 +1,8 @@
 <?php
 
 use App\Notifications\DeliveryFailure;
+use App\Notifications\MarketingDelivery;
+use App\Notifications\MarketingOptOutLink;
 use App\Notifications\PrepareSendings;
 use App\Notifications\ProviderAmqpEndpoint;
 use App\Notifications\ProviderDns;
@@ -31,12 +33,12 @@ $token = Str::random(32);
 $callbackToken = Str::random(32);
 config(['homer.api_token' => $token, 'homer.callback_api_token' => $callbackToken, 'app.key' => 'base64:'.base64_encode(random_bytes(32))]);
 
-$request = function (string $method, string $path, array $payload, int $expected, ?string $credential = null) use ($kernel, $token, $callbackToken): array {
+$request = function (string $method, string $path, array $payload, int $expected, ?string $credential = null, array $headers = []) use ($kernel, $token, $callbackToken): array {
     $request = Request::create('/api/v1/'.$path, $method, server: [
         'HTTP_AUTHORIZATION' => 'Bearer '.($credential ?? ($path === 'sending/status' ? $callbackToken : $token)),
         'HTTP_ACCEPT' => 'application/json',
         'CONTENT_TYPE' => 'application/json',
-    ], content: json_encode($payload, JSON_THROW_ON_ERROR));
+    ] + $headers, content: json_encode($payload, JSON_THROW_ON_ERROR));
     $response = $kernel->handle($request);
     if ($response->getStatusCode() !== $expected) {
         throw new RuntimeException("$method $path expected HTTP $expected, got ".$response->getStatusCode());
@@ -118,6 +120,36 @@ $cases = [
         ], 400);
         if (DB::table('messages')->where('eventId', 'bulk-rollback')->exists()) {
             throw new RuntimeException('An invalid UUID did not roll back earlier inserts.');
+        }
+    },
+    'sparse notification batches return records in request order' => function () use ($request): void {
+        $created = $request('POST', 'message', [
+            ['content' => 'First'],
+            ['eventId' => 'sparse-batch-event', 'content' => 'Second'],
+            ['shortContent' => 'Third'],
+        ], 200)['data'];
+        $labels = array_map(fn (array $row) => $row['content'] ?: $row['shortContent'], $created);
+        if ($labels !== ['First', 'Second', 'Third'] || $created[1]['eventId'] !== 'sparse-batch-event') {
+            throw new RuntimeException('Mixed-field validation reordered the accepted records.');
+        }
+    },
+    'manual sending requests can be retried without creating duplicates' => function () use ($request, $createChannel): void {
+        $channel = $createChannel();
+        $payload = ['channel' => $channel, 'content' => 'Synthetic', 'destination' => 'fixture'];
+        $headers = ['HTTP_IDEMPOTENCY_KEY' => 'sms:request-'.Str::uuid()];
+        $request('POST', 'sending', ['content' => 'Missing channel'], 400, headers: $headers);
+        $created = $request('POST', 'sending', $payload, 201, headers: $headers)['data'];
+        $replay = $request('POST', 'sending', array_reverse($payload, true), 200, headers: $headers)['data'];
+        $request('POST', 'sending', array_replace($payload, ['content' => 'Different']), 409, headers: $headers);
+        $request('POST', 'sending', $payload, 400, headers: ['HTTP_IDEMPOTENCY_KEY' => 'invalid header']);
+        if ($replay['id'] !== $created['id'] || DB::table('sendings')->where('channel', $channel)->count() !== 1) {
+            throw new RuntimeException('Replaying a manual request created a second sending.');
+        }
+        $request('DELETE', 'sending/'.$created['id'], [], 204);
+        $request('POST', 'sending', $payload, 410, headers: $headers);
+        $new = $request('POST', 'sending', $payload, 201, headers: ['HTTP_IDEMPOTENCY_KEY' => 'sms:request-'.Str::uuid()])['data'];
+        if ($new['id'] === $created['id'] || DB::table('sendings')->where('channel', $channel)->count() !== 1) {
+            throw new RuntimeException('A deleted request was recreated or a separate manual request was blocked.');
         }
     },
     'Telegram routing uses a chat ID and event log includes level' => function () use ($app, $request, $createChannel): void {
@@ -725,7 +757,7 @@ $cases = [
         $prepare = $app->make(PrepareSendings::class);
         $prepare->batch(10);
 
-        $link = \Illuminate\Support\Facades\URL::temporarySignedRoute('preferences.unsubscribe', now()->addDay(), ['recipient' => $person['id']]);
+        $link = $app->make(MarketingOptOutLink::class)->issue($person['id']);
         $status = fn (string $url, string $method) => $kernel->handle(Request::create($url, $method))->getStatusCode();
         if ($status($link.'&altered=1', 'POST') !== 403 || $status($link, 'GET') !== 200
             || DB::table('recipients')->where('id', $person['id'])->value('isSubscribe') !== true
@@ -742,6 +774,131 @@ $cases = [
         $app->make(App\Notifications\DeliverSendings::class)->batch(3);
         if (DB::table('sendings')->where('message', $queued['id'])->value('deliveryError') !== 'recipient_unsubscribed') {
             throw new RuntimeException('Marketing already queued before opt-out was not cancelled.');
+        }
+    },
+    'unsubscribe link keeps its original addresses after contact changes' => function () use ($app, $kernel, $request): void {
+        $recipient = $request('POST', 'recipient', [
+            'phone' => 'previous-phone', 'email' => 'previous@example.invalid', 'isSubscribe' => true,
+        ], 201)['data'];
+        $link = $app->make(MarketingOptOutLink::class)->issue($recipient['id']);
+        $legacy = \Illuminate\Support\Facades\URL::temporarySignedRoute(
+            'preferences.unsubscribe', now()->addDay(), ['recipient' => $recipient['id']],
+        );
+        $request('PATCH', 'recipient/'.$recipient['id'], [
+            'phone' => 'new-phone', 'email' => 'new@example.invalid',
+        ], 200);
+        $status = fn (string $url, string $method) => $kernel->handle(Request::create($url, $method))->getStatusCode();
+        if ($status($legacy, 'POST') !== 410 || $status($link, 'GET') !== 200
+            || MarketingDelivery::isAddressOptedOut('builtinEmail', 'previous@example.invalid')
+            || $status($link, 'POST') !== 200
+            || ! MarketingDelivery::isAddressOptedOut('builtinEmail', 'previous@example.invalid')
+            || ! MarketingDelivery::isAddressOptedOut('smsIdgtl', 'previous-phone')
+            || MarketingDelivery::isAddressOptedOut('builtinEmail', 'new@example.invalid')
+            || DB::table('recipients')->where('id', $recipient['id'])->value('isSubscribe') !== true) {
+            throw new RuntimeException('An unsubscribe link changed its scope after the contact was edited.');
+        }
+
+        $newLink = $app->make(MarketingOptOutLink::class)->issue($recipient['id']);
+        $request('DELETE', 'recipient/'.$recipient['id'], [], 204);
+        if ($status($newLink, 'POST') !== 200 || ! MarketingDelivery::isAddressOptedOut('builtinEmail', 'new@example.invalid')) {
+            throw new RuntimeException('Deleting a contact invalidated the opt-out for its original addresses.');
+        }
+    },
+    'editing a prepared promotion cannot bypass its opt-out' => function () use ($app, $request, $createChannel): void {
+        $sms = $createChannel();
+        $recipient = $request('POST', 'recipient', ['phone' => 'promotion-type-phone', 'isSubscribe' => true], 201)['data'];
+        $message = $request('POST', 'message', ['type' => 2, 'recipientId' => $recipient['phone'], 'channels' => [$sms]], 200)['data'][0];
+        $app->make(PrepareSendings::class)->batch(10);
+        $request('PATCH', 'recipient/'.$recipient['id'], ['isSubscribe' => false], 200);
+        $request('PATCH', 'message/'.$message['id'], ['type' => 0], 400);
+        $request('PATCH', 'message/'.$message['id'], ['type' => 2, 'subject' => 'Allow unrelated edits'], 200);
+        try {
+            $app->make(App\Notifications\NotificationRecords::class)->updateMessage($message['id'], ['status' => 0]);
+            throw new RuntimeException('A prepared message was reset to the intake queue.');
+        } catch (\Illuminate\Validation\ValidationException $error) {
+            if (! isset($error->errors()['status'])) {
+                throw $error;
+            }
+        }
+        $app->make(App\Notifications\DeliverSendings::class)->batch(10);
+        if (DB::table('sendings')->where('message', $message['id'])->value('deliveryError') !== 'recipient_unsubscribed') {
+            throw new RuntimeException('Editing a queued promotion bypassed the recipient opt-out.');
+        }
+    },
+    'advertising classification survives detaching moving and editing the parent' => function () use ($app, $request, $createChannel): void {
+        $channel = $createChannel();
+        $phone = 'sticky-marketing-test';
+        $recipient = $request('POST', 'recipient', ['phone' => $phone, 'isSubscribe' => true], 201)['data'];
+        $promotion = ['type' => 2, 'recipientId' => $phone, 'channels' => [$channel]];
+        $detached = $request('POST', 'message', $promotion, 200)['data'][0];
+        $moved = $request('POST', 'message', $promotion, 200)['data'][0];
+        $service = $request('POST', 'message', ['type' => 0, 'recipientId' => $phone], 200)['data'][0];
+        $app->make(PrepareSendings::class)->batch(10);
+        $detachedId = DB::table('sendings')->where('message', $detached['id'])->value('id');
+        $movedId = DB::table('sendings')->where('message', $moved['id'])->value('id');
+
+        $scenario = $request('POST', 'scenario', ['messageType' => 2], 201)['data'];
+        $draft = $request('POST', 'message', ['scenario_id' => $scenario['uuid'], 'recipientId' => $phone], 200)['data'][0];
+        $manual = $request('POST', 'sending', [
+            'message' => $draft['id'], 'channel' => $channel, 'destination' => $phone, 'content' => 'Manual promotion',
+        ], 201)['data'];
+        $request('PATCH', 'recipient/'.$recipient['id'], ['isSubscribe' => false], 200);
+        $request('PATCH', 'sending/'.$detachedId, ['message' => null, 'requiresMarketingConsent' => false], 200);
+        $request('PATCH', 'sending/'.$movedId, ['message' => $service['id']], 200);
+        $request('PATCH', 'message/'.$draft['id'], ['type' => 0, 'scenario_id' => null], 200);
+        $app->make(App\Notifications\DeliverSendings::class)->batch(10);
+
+        foreach ([
+            $detachedId => 'marketing_destination_unverified',
+            $movedId => 'recipient_unsubscribed',
+            $manual['id'] => 'recipient_unsubscribed',
+        ] as $id => $reason) {
+            $sending = DB::table('sendings')->find($id);
+            if ($sending->status !== 4 || $sending->deliveryError !== $reason || ! $sending->requiresMarketingConsent) {
+                throw new RuntimeException('Editing the sending or its parent removed required marketing consent.');
+            }
+        }
+        if (array_key_exists('requiresMarketingConsent', $manual)) {
+            throw new RuntimeException('The internal consent marker leaked into the public API.');
+        }
+    },
+    'automatic preparation reuses a matching manual sending' => function () use ($app, $request, $createChannel): void {
+        $channel = $createChannel();
+        $url = 'https://public.provider.invalid/manual-route-fixture';
+        $previousHosts = config('homer.provider_http_hosts');
+        config(['homer.provider_http_hosts' => ['public.provider.invalid']]);
+        Http::fake([$url => Http::response(['items' => [['messageUuid' => 'synthetic-manual']]])]);
+        try {
+            $request('PATCH', 'channel/'.$channel, ['config' => ['url' => $url]], 200);
+            $prepare = $app->make(PrepareSendings::class);
+            $delivery = $app->make(App\Notifications\DeliverSendings::class);
+            $phone = 'manual-route-fixture';
+            $request('POST', 'recipient', ['phone' => $phone], 201);
+            $payload = ['recipientId' => $phone, 'channels' => [$channel], 'content' => 'Same text'];
+            $first = $request('POST', 'message', $payload, 200)['data'][0];
+            $row = ['message' => $first['id'], 'channel' => $channel, 'destination' => $phone, 'content' => 'Same text'];
+            $manual = $request('POST', 'sending', $row, 201)['data'];
+            $before = Http::recorded()->count();
+            $delivery->batch(10);
+            $prepare->batch(10);
+            $delivery->batch(10);
+            $prepared = DB::table('sendings')->where('message', $first['id'])->pluck('id')->all();
+            if ($prepared !== [$manual['id']] || Http::recorded()->count() !== $before + 1
+                || DB::table('messages')->where('id', $first['id'])->value('status') !== 3) {
+                throw new RuntimeException('Preparing the parent duplicated a previously delivered manual sending.');
+            }
+
+            $second = $request('POST', 'message', $payload, 200)['data'][0];
+            $row['message'] = $second['id'];
+            $matching = $request('POST', 'sending', $row, 201)['data'];
+            $request('PATCH', 'sending/'.$matching['id'], ['isDeleted' => true], 200);
+            $request('POST', 'sending', array_replace($row, ['destination' => 'other-fixture']), 201);
+            $prepare->batch(10);
+            if (DB::table('sendings')->where('message', $second['id'])->where('destination', $phone)->where('isDeleted', false)->count() !== 1) {
+                throw new RuntimeException('A deleted or different route suppressed a valid automatic sending.');
+            }
+        } finally {
+            config(['homer.provider_http_hosts' => $previousHosts]);
         }
     },
     'marketing cannot select another contact through metadata or bypass preparation' => function () use ($app, $request, $createChannel): void {
@@ -793,6 +950,53 @@ $cases = [
         $app->make(App\Notifications\DeliverSendings::class)->batch(10);
         if (DB::table('sendings')->where('message', $scheduled['id'])->value('deliveryError') !== 'recipient_unsubscribed') {
             throw new RuntimeException('A queued shared email did not respect a later opt-out with different casing.');
+        }
+    },
+    'shared address opt-out survives contact changes and deletion' => function () use ($app, $request, $createChannel): void {
+        $email = $createChannel('builtinEmail');
+        $address = 'durable@example.invalid';
+        $active = $request('POST', 'recipient', ['phone' => 'active-address-fixture', 'email' => $address, 'isSubscribe' => true], 201)['data'];
+        $opted = $request('POST', 'recipient', ['phone' => 'opted-address-fixture', 'email' => strtoupper($address), 'isSubscribe' => true], 201)['data'];
+        $payload = ['type' => 2, 'recipientId' => $active['phone'], 'channels' => [$email]];
+        $queued = $request('POST', 'message', $payload, 200)['data'][0];
+        $prepare = $app->make(PrepareSendings::class);
+        $prepare->batch(10);
+
+        $request('PATCH', 'recipient/'.$opted['id'], ['isSubscribe' => false], 200);
+        $request('PATCH', 'recipient/'.$opted['id'], ['email' => 'other@example.invalid', 'isSubscribe' => true], 200);
+        $request('DELETE', 'recipient/'.$opted['id'], [], 204);
+        $new = $request('POST', 'message', $payload, 200)['data'][0];
+        $prepare->batch(10);
+        $app->make(App\Notifications\DeliverSendings::class)->batch(10);
+        if (DB::table('sendings')->where('message', $new['id'])->exists()
+            || DB::table('sendings')->where('message', $queued['id'])->value('deliveryError') !== 'recipient_unsubscribed') {
+            throw new RuntimeException('Editing or deleting a shared contact removed a previous opt-out.');
+        }
+    },
+    'editing scenario type does not reclassify prepared delivery' => function () use ($app, $request, $createChannel): void {
+        $sms = $createChannel();
+        $scenario = $request('POST', 'scenario', [
+            'messageType' => 0,
+            'channelsFirstOf' => [['channel' => $sms, 'isActive' => true, 'destinationFieldPath' => 'phone']],
+        ], 201)['data'];
+        $payload = ['scenario_id' => $scenario['uuid'], 'metadata' => ['phone' => '+79010000000']];
+        $message = $request('POST', 'message', $payload, 200)['data'][0];
+        $prepare = $app->make(PrepareSendings::class);
+        $prepare->batch(10);
+        $sending = DB::table('sendings')->where('message', $message['id']);
+        if (! $sending->exists()) {
+            throw new RuntimeException('The fixture did not prepare a service sending.');
+        }
+        $request('PATCH', 'scenario/'.$scenario['id'], ['messageType' => 2], 200);
+        $app->make(App\Notifications\DeliverSendings::class)->batch(1);
+        // The channel has no URL. A configuration failure proves dispatch reached the provider.
+        if ($sending->value('deliveryError') !== 'missing_provider_configuration') {
+            throw new RuntimeException('The edited scenario was applied to an already prepared sending.');
+        }
+        $new = $request('POST', 'message', $payload, 200)['data'][0];
+        $prepare->batch(10);
+        if (DB::table('sendings')->where('message', $new['id'])->exists()) {
+            throw new RuntimeException('The edited scenario was not applied to a newly prepared message.');
         }
     },
     'event receipts survive removal and avoid re-rendering accepted events' => function () use ($app, $request): void {
@@ -867,6 +1071,35 @@ $cases = [
             }
         } finally {
             Carbon::setTestNow();
+        }
+    },
+    'quiet hours resolve skipped and repeated local times' => function () use ($app, $request, $createChannel): void {
+        $channel = $createChannel();
+        $quiet = ['timezone' => 'America/New_York', 'start' => '23:00', 'end' => '02:30'];
+        $request('POST', 'recipient', ['phone' => 'dst-fixture', 'quietHours' => $quiet], 201);
+        Carbon::setTestNow(Carbon::parse('2026-03-08T01:45:00-05:00'));
+        try {
+            $message = $request('POST', 'message', [
+                'recipientId' => 'dst-fixture', 'channels' => [$channel], 'expire' => '2026-03-08T03:15:00-04:00',
+            ], 200)['data'][0];
+            $app->make(PrepareSendings::class)->batch(10);
+            $counts = $app->make(App\Notifications\DeliverSendings::class)->batchWithResults(10);
+            $retryAt = DB::table('sendings')->where('message', $message['id'])->value('retryAt');
+            if ($counts['deferred'] !== 1 || $retryAt === null
+                || ! Carbon::parse($retryAt)->equalTo(Carbon::parse('2026-03-08T03:00:00-04:00'))) {
+                throw new RuntimeException('A spring clock change incorrectly expired a deliverable notification.');
+            }
+        } finally {
+            Carbon::setTestNow();
+        }
+
+        $quiet['end'] = '01:30';
+        $settings = json_encode($quiet, JSON_THROW_ON_ERROR);
+        foreach (['-04:00', '-05:00'] as $offset) {
+            $allowed = App\Notifications\QuietHours::nextAllowed($settings, '2026-11-01T01:15:00'.$offset);
+            if ($allowed?->toIso8601String() !== '2026-11-01T01:30:00'.$offset) {
+                throw new RuntimeException('Quiet hours used the wrong occurrence of a repeated local time.');
+            }
         }
     },
     'templates render fixed revisions and escape HTML variables' => function () use ($app, $request): void {

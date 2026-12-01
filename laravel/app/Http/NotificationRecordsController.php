@@ -2,6 +2,7 @@
 
 namespace App\Http;
 
+use App\Notifications\ManualSendingIntake;
 use App\Notifications\NotificationRecords;
 use App\Notifications\Resource;
 use Illuminate\Http\JsonResponse;
@@ -11,12 +12,17 @@ use Symfony\Component\HttpFoundation\Response;
 
 final class NotificationRecordsController
 {
-    public function createSending(Request $request, NotificationRecords $records): JsonResponse
+    public function createSending(Request $request, ManualSendingIntake $intake): JsonResponse
     {
         $input = JsonPayload::object($request->getContent());
         Validator::make($input, ['status' => 'missing'])->validate();
 
-        return $this->respond($records->saveSending($input), 201);
+        $keys = $request->headers->all('Idempotency-Key');
+        abort_if(count($keys) > 1 || ($keys !== [] && ! preg_match('/\A[A-Za-z0-9._:-]{1,128}\z/', $keys[0])),
+            400, 'Invalid Idempotency-Key.');
+        $result = $intake->create($input, $keys[0] ?? null);
+
+        return $this->respond($result['record'], $result['created'] ? 201 : 200);
     }
 
     public function update(Request $request, NotificationRecords $records, string $record, string $key): JsonResponse

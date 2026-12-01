@@ -71,6 +71,7 @@ final class PrepareSendings
 
             $sendings = [];
             $prepared = [];
+            $marketingIds = [];
             $blockedAddresses = null;
             foreach ($active as $message) {
                 $storedRecipient = $recipients->get($message->recipientId);
@@ -83,6 +84,7 @@ final class PrepareSendings
                 $marketing = $type === MarketingDelivery::TYPE;
                 $allowsDestination = null;
                 if ($marketing) {
+                    $marketingIds[] = $message->id;
                     $blockedAddresses ??= MarketingDelivery::blockedAddresses($recipients->all());
                     $allowsDestination = static fn (string $sender, string $destination): bool =>
                         MarketingDelivery::denial($storedRecipient, $sender, $destination) === null
@@ -114,7 +116,7 @@ final class PrepareSendings
                     }
                     $selectedChannels[] = $code;
                     $sendings[] = [
-                        'uuid' => '',
+                        'ordinal' => count($sendings),
                         'message' => $message->id,
                         'channel' => $code,
                         'destination' => $destination,
@@ -122,12 +124,10 @@ final class PrepareSendings
                         'subject' => $message->subject,
                         'expire' => $message->expire,
                         'mustBeSend' => $message->mustBeSend,
-                        'status' => NotificationStatus::NEW->value,
-                        'createdAt' => $now,
-                        'updatedAt' => $now,
+                        'requiresMarketingConsent' => $marketing,
                     ];
                     if (count($sendings) === 500) {
-                        Resource::Sending->query()->insert($sendings);
+                        $this->insertMissingSendings($sendings, $now);
                         $sendings = [];
                     }
                 }
@@ -141,7 +141,12 @@ final class PrepareSendings
             }
 
             if ($sendings !== []) {
-                Resource::Sending->query()->insert($sendings);
+                $this->insertMissingSendings($sendings, $now);
+            }
+
+            if ($marketingIds !== []) {
+                Resource::Sending->query()->whereIntegerInRaw('message', $marketingIds)->where('requiresMarketingConsent', false)
+                    ->update(['requiresMarketingConsent' => true]);
             }
 
             $status = DeliverSendings::AGGREGATE_STATUS_SQL;
@@ -163,5 +168,28 @@ final class PrepareSendings
 
             return $messages->count();
         }, 3);
+    }
+
+    private function insertMissingSendings(array $sendings, Carbon $now): void
+    {
+        // The parent rows stay locked from route selection through insertion and aggregation.
+        DB::insert(<<<'SQL'
+            INSERT INTO sendings (
+                uuid, message, channel, destination, content, subject, expire, "mustBeSend",
+                status, "createdAt", "updatedAt", "requiresMarketingConsent"
+            )
+            SELECT '', candidate.message, candidate.channel, candidate.destination, candidate.content, candidate.subject,
+                   candidate.expire, candidate."mustBeSend", 0, ?, ?, candidate."requiresMarketingConsent"
+            FROM jsonb_to_recordset(CAST(? AS jsonb)) AS candidate(
+                ordinal integer, message bigint, channel text, destination text, content text, subject text,
+                expire timestamptz, "mustBeSend" timestamptz, "requiresMarketingConsent" boolean
+            )
+            WHERE NOT EXISTS (
+                SELECT 1 FROM sendings AS existing
+                WHERE existing.message = candidate.message AND existing.channel = candidate.channel
+                  AND existing.destination = candidate.destination AND NOT existing."isDeleted"
+            )
+            ORDER BY candidate.ordinal
+            SQL, [$now, $now, json_encode($sendings, JSON_THROW_ON_ERROR)]);
     }
 }

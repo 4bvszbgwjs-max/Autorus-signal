@@ -61,9 +61,7 @@ final class DeliverSendings
         $recipient = $message !== null && $message->recipientId !== ''
             ? Resource::Recipient->query()->where('phone', $message->recipientId)->first()
             : null;
-        $marketing = $message?->type === MarketingDelivery::TYPE || ($message?->scenario_id !== null
-            && Resource::Scenario->query()->where('uuid', $message->scenario_id)->where('messageType', MarketingDelivery::TYPE)->exists());
-        if ($marketing) {
+        if ($sending->requiresMarketingConsent || MarketingDelivery::requiresConsent($message)) {
             $denial = MarketingDelivery::denial($recipient, $channel->sender, $sending->destination);
             if ($denial !== null || MarketingDelivery::isAddressOptedOut($channel->sender, $sending->destination)) {
                 return ['skipped', ['status' => NotificationStatus::UNSENT->value, 'deliveryError' => $denial ?? 'recipient_unsubscribed']];

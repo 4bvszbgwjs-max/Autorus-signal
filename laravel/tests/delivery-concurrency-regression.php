@@ -9,6 +9,7 @@ use App\Notifications\Resource;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Str;
 use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
 
 require __DIR__.'/../vendor/autoload.php';
@@ -45,8 +46,9 @@ $intake = $app->make(MessageIntake::class);
 $records = $app->make(NotificationRecords::class);
 $purge = $app->make(PurgeExpired::class);
 $channel = 'test-delivery-concurrency';
-$fixture = static function (string $key, bool $expired) use ($intake, $records, $channel): array {
-    $parent = $intake->create([['eventId' => $key, 'expire' => $expired ? now()->subMinute() : now()->addMinute()]])[0]['id'];
+$eventPrefix = 'delivery-concurrency-'.Str::uuid().'-';
+$fixture = static function (string $key, bool $expired) use ($intake, $records, $channel, $eventPrefix): array {
+    $parent = $intake->create([['eventId' => $eventPrefix.$key, 'expire' => $expired ? now()->subMinute() : now()->addMinute()]])[0]['id'];
     $child = $records->saveSending([
         'channel' => $channel, 'message' => $parent, 'content' => 'Synthetic only', 'destination' => 'synthetic',
         'expire' => now()->addHour(),
@@ -104,7 +106,7 @@ try {
     fwrite(STDERR, $error->getMessage().PHP_EOL);
 } finally {
     DB::table('sendings')->where('channel', $channel)->delete();
-    DB::table('messages')->whereIn('eventId', ['purge-won', 'delete-won', 'claim-won'])->delete();
+    DB::table('messages')->whereIn('eventId', [$eventPrefix.'purge-won', $eventPrefix.'delete-won', $eventPrefix.'claim-won'])->delete();
     DB::table('channels')->where('code', $channel)->delete();
     DB::disconnect($peer);
 }

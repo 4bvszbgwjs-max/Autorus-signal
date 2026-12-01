@@ -2,6 +2,8 @@
 
 use App\Notifications\AdminSpreadsheet;
 use App\Notifications\AdminTransfer;
+use App\Notifications\DeliverSendings;
+use App\Notifications\NotificationTemplates;
 use App\Notifications\Resource;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Support\Facades\DB;
@@ -81,6 +83,92 @@ try {
         || ! DB::table('messages')->where('eventId', $exported->eventId)->whereNull('templateCode')->exists()) {
         throw new RuntimeException('A JSON export with null template provenance could not create a new ordinary message.');
     }
+    $templates = $app->make(NotificationTemplates::class);
+    $templates->publish(['code' => 'export-fixture', 'locale' => 'en', 'content' => 'Hello {{name}}']);
+    $templated = $transfer->save(Resource::Message, [
+        'templateCode' => 'export-fixture', 'templateLocale' => 'en', 'metadata' => (object) ['name' => 'QA'],
+    ]);
+    $source = Resource::Message->query()->find($templated['id']);
+    $snapshot = json_decode(json_encode(AdminTransfer::exportRecord(Resource::Message, $source), JSON_THROW_ON_ERROR), flags: JSON_THROW_ON_ERROR);
+    $snapshot->eventId = (string) Str::uuid();
+    $snapshot->uuid = (string) Str::uuid();
+    $eventId = (string) Str::uuid();
+    $csvRows = [
+        ['eventId', 'templateCode', 'templateLocale', 'templateVersion', 'metadata'],
+        [$eventId, 'export-fixture', 'en', '1', '{"name":"From CSV"}'],
+    ];
+    $file = fopen($csv, 'wb');
+    foreach ($csvRows as $row) {
+        fputcsv($file, $row, escape: '');
+    }
+    fclose($file);
+    if ($transfer->import(Resource::Message, $sheets->read(Resource::Message, $csv, 'csv')) !== 1
+        || DB::table('messages')->where('eventId', $eventId)->value('content') !== 'Hello From CSV') {
+        throw new RuntimeException('A pinned template reference without a snapshot did not render on CSV import.');
+    }
+
+    ob_start();
+    try {
+        $sheets->writeCsv(Resource::Message);
+        file_put_contents($csv, ob_get_contents());
+    } finally {
+        ob_end_clean();
+    }
+    $exportedCsv = collect($sheets->read(Resource::Message, $csv, 'csv'))->firstWhere('eventId', $templated['eventId']);
+    if (($exportedCsv->templateSnapshot ?? null) !== true) {
+        throw new RuntimeException('The CSV export did not preserve the snapshot marker.');
+    }
+    $exportedCsv->eventId = (string) Str::uuid();
+    $exportedCsv->uuid = (string) Str::uuid();
+    $templates->query()->where('code', 'export-fixture')->delete();
+    if ($transfer->import(Resource::Message, [$snapshot]) !== 1
+        || ! DB::table('messages')->where('eventId', $snapshot->eventId)
+            ->where('content', 'Hello QA')->where('templateCode', 'export-fixture')
+            ->where('templateLocale', 'en')->where('templateVersion', 1)->exists()) {
+        throw new RuntimeException('A rendered message could not be restored without its original template.');
+    }
+    if ($transfer->import(Resource::Message, [$exportedCsv]) !== 1
+        || DB::table('messages')->where('eventId', $exportedCsv->eventId)->value('content') !== 'Hello QA') {
+        throw new RuntimeException('The CSV export did not restore the original rendered text.');
+    }
+    $channel = 'restore-promotion';
+    $transfer->save(Resource::Channel, ['code' => $channel, 'name' => 'Fixture', 'sender' => 'smsIdgtl']);
+    $parent = $transfer->save(Resource::Message, ['type' => 2]);
+    $sending = $transfer->save(Resource::Sending, [
+        'message' => $parent['id'], 'channel' => $channel, 'destination' => 'opted-out-fixture', 'content' => 'Synthetic',
+    ]);
+    $transfer->save(Resource::Sending, ['message' => null], (string) $sending['id']);
+    $stored = Resource::Sending->query()->find($sending['id']);
+    $json = json_decode(json_encode(AdminTransfer::exportRecord(Resource::Sending, $stored), JSON_THROW_ON_ERROR), flags: JSON_THROW_ON_ERROR);
+    ob_start();
+    try {
+        $sheets->writeCsv(Resource::Sending);
+        file_put_contents($csv, ob_get_contents());
+    } finally {
+        ob_end_clean();
+    }
+    $exportedCsv = $sheets->read(Resource::Sending, $csv, 'csv')[0];
+    $xlsx = $sheets->writeXlsx(Resource::Sending);
+    try {
+        $exportedXlsx = $sheets->read(Resource::Sending, $xlsx, 'xlsx')[0];
+    } finally {
+        unlink($xlsx);
+    }
+
+    $id = $sending['id'];
+    foreach ([$json, $exportedCsv, $exportedXlsx] as $export) {
+        $transfer->remove(Resource::Sending, (string) $id);
+        $transfer->import(Resource::Sending, [$export]);
+        $restored = Resource::Sending->query()->where('channel', $channel)->first();
+        $id = $restored->id;
+        $transfer->import(Resource::Sending, [(object) ['id' => $id, 'requiresMarketingConsent' => false]]);
+        $app->make(DeliverSendings::class)->batch(1);
+        $result = Resource::Sending->query()->find($id);
+        if (! $result->requiresMarketingConsent || $result->message !== null || $result->deliveryError !== 'marketing_destination_unverified') {
+            throw new RuntimeException('The detached promotion lost its consent marker on export or import.');
+        }
+    }
+
     try {
         $unexpected = $sheets->writeXlsx(Resource::Message);
         unlink($unexpected);

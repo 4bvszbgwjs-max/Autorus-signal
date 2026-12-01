@@ -77,12 +77,23 @@ final class OpenApiController
             $create = $resource === 'message'
                 ? ['oneOf' => [$input, ['type' => 'array', 'items' => $input]]]
                 : $input;
-            $paths[$base]['post'] = $this->operation('create_'.$resource, $resource === 'message' ? 200 : 201, $create);
+            $paths[$base]['post'] = $this->operation('create_'.$resource, $resource === 'message' ? 200 : 201, $create, $resource === 'sending' ? [409, 410] : []);
             if ($resource === 'message') {
-                $paths[$base]['post']['description'] = 'New notifications start at status 0. Omit status. The response data contains only created notifications. Meta reports submitted, created and duplicates. A conflict on UUID rolls back the entire request.';
+                $paths[$base]['post']['description'] = 'New notifications start at status 0. Omit status. The response data contains only created notifications in request order. Meta reports submitted, created and duplicates. A conflict on UUID rolls back the entire request.';
             }
             if ($resource === 'sending') {
-                $paths[$base]['post']['description'] = 'New sendings start at status 0. Omit status from the request.';
+                $paths[$base]['post']['description'] = 'New sendings start at status 0. Omit status from the request. '
+                    .'Reuse the same Idempotency-Key for retries of one manual sending.';
+                $paths[$base]['post']['parameters'][] = [
+                    'name' => 'Idempotency-Key', 'in' => 'header',
+                    'schema' => ['type' => 'string', 'pattern' => '^[A-Za-z0-9._:-]{1,128}$'],
+                ];
+                $paths[$base]['post']['responses'][200] = [
+                    ...$paths[$base]['post']['responses'][201],
+                    'description' => 'The sending already exists for this key. Returns its current record.',
+                ];
+                $paths[$base]['post']['responses'][409]['description'] = 'The key was already used with a different payload.';
+                $paths[$base]['post']['responses'][410]['description'] = 'The original sending was deleted. The key stays reserved.';
             }
             unset($input['required']);
             $paths[$detail]['patch'] = $this->operation('patch_'.$resource, 200, $input, [404, 409]);

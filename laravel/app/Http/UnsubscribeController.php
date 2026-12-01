@@ -2,21 +2,20 @@
 
 namespace App\Http;
 
-use App\Notifications\Resource;
+use App\Notifications\MarketingOptOutLink;
 use Illuminate\Http\Request;
 use Symfony\Component\HttpFoundation\Response;
 
 final class UnsubscribeController
 {
-    public function __invoke(Request $request, string $recipient): Response
+    public function __invoke(Request $request, MarketingOptOutLink $links, string $recipient): Response
     {
         $id = filter_var($recipient, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
         abort_if($id === false, 404);
-        $query = Resource::Recipient->query()->where('id', $id);
+        $snapshot = $request->query('addresses');
+        $addresses = $links->decode(is_string($snapshot) ? $snapshot : null);
         if ($request->isMethod('POST')) {
-            abort_if(! $query->update(['isSubscribe' => false, 'updatedAt' => now()]), 404);
-        } else {
-            abort_unless($query->exists(), 404);
+            $links->confirm($id, $addresses);
         }
 
         return response()->view('unsubscribe', ['confirmed' => $request->isMethod('POST')], headers: [

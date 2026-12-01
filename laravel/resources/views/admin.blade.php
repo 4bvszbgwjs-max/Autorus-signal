@@ -237,8 +237,8 @@
                         <button class="button primary" type="submit">Сохранить</button>
                     </form>
                     @if ($key !== null)
-                        @if ($resource === App\Notifications\Resource::Recipient)
-                            <p><a rel="noreferrer" href="{{ URL::temporarySignedRoute('preferences.unsubscribe', now()->addDays(30), ['recipient' => $key]) }}">Ссылка для отказа от рекламных уведомлений</a></p>
+                        @if (isset($unsubscribeUrl))
+                            <p><a rel="noreferrer" href="{{ $unsubscribeUrl }}">Ссылка для отказа от рекламных уведомлений</a></p>
                         @endif
                         <form class="delete" method="post" action="{{ route('admin.delete', [...$params, 'key'=>$key]) }}" data-confirm="{{ $resource === App\Notifications\Resource::Channel ? 'Отключить канал? История отправок сохранится. Отправки в обработке могут завершиться.' : 'Удалить запись?' }}">
                             @csrf

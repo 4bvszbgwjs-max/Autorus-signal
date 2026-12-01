@@ -7,6 +7,7 @@ use App\Notifications\AdminSpreadsheet;
 use App\Notifications\AdminTransfer;
 use App\Notifications\Directory;
 use App\Notifications\MarketingDelivery;
+use App\Notifications\MarketingOptOutLink;
 use App\Notifications\Resource;
 use App\Notifications\ScenarioRouting;
 use Illuminate\Http\Request;
@@ -81,14 +82,16 @@ final class AdminController
         return view('admin', ['resource' => $type, 'rows' => $rows]);
     }
 
-    public function form(Request $request, Directory $directory, string $resource, ?string $key = null)
+    public function form(Request $request, Directory $directory, MarketingOptOutLink $optOutLinks, string $resource, ?string $key = null)
     {
         $type = Resource::from($resource);
+        $record = $key === null ? null : $directory->find($type, $key);
 
         return view('admin', [
             'resource' => $type,
             'key' => $key,
-            'record' => $key === null ? [] : $this->present($type, $directory->find($type, $key)),
+            'record' => $record === null ? [] : $this->present($type, $record),
+            'unsubscribeUrl' => $type === Resource::Recipient && $record !== null ? $optOutLinks->issue($record->id) : null,
             'scenarioChannels' => $type === Resource::Scenario ? $this->scenarioChannels() : [],
         ]);
     }
@@ -187,7 +190,7 @@ final class AdminController
             echo "[\n";
             $separator = '';
             foreach ($type->query()->lazyById(250, $type->key()) as $row) {
-                echo $separator.json_encode($type->serialize($row), JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+                echo $separator.json_encode(AdminTransfer::exportRecord($type, $row), JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
                 $separator = ",\n";
             }
             echo "\n]\n";
