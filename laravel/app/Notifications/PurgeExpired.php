@@ -20,9 +20,11 @@ final class PurgeExpired
                 return 0;
             }
 
-            $sendings = Resource::Sending->query()->whereIn('message', $ids);
-            $claimed = (clone $sendings)->orderBy('id')->lockForUpdate()->get(['message', 'claimedAt'])
-                ->whereNotNull('claimedAt')->pluck('message');
+            $locked = Resource::Sending->query()->whereIn('message', $ids)
+                ->select('message', 'claimedAt')->orderBy('id')->lockForUpdate();
+            // Recheck after acquiring all child locks. A worker can claim while we lock parents.
+            $claimed = DB::query()->fromSub($locked, 'locked_sendings')->groupBy('message')
+                ->havingRaw('count(*) filter (where "claimedAt" is not null) > 0')->pluck('message');
             $eligible = $ids->diff($claimed)->values();
             Resource::Sending->query()->whereIn('message', $eligible)->delete();
 

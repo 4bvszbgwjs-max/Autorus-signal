@@ -9,6 +9,11 @@ use PDOException;
 use PhpAmqpLib\Connection\AbstractConnection;
 use PhpAmqpLib\Connection\AMQPConnectionConfig;
 use PhpAmqpLib\Connection\AMQPConnectionFactory;
+use PhpAmqpLib\Exception\AMQPConnectionClosedException;
+use PhpAmqpLib\Exception\AMQPDataReadException;
+use PhpAmqpLib\Exception\AMQPIOException;
+use PhpAmqpLib\Exception\AMQPProtocolChannelException;
+use PhpAmqpLib\Exception\AMQPSocketException;
 use PhpAmqpLib\Exception\AMQPTimeoutException;
 use PhpAmqpLib\Message\AMQPMessage;
 use PhpAmqpLib\Wire\AMQPTable;
@@ -20,9 +25,43 @@ final class RabbitMq
 
     private const ATTEMPTS_HEADER = 'signal-intake-attempts';
 
-    public function __construct(private readonly ProviderAmqpEndpoint $endpoint) {}
+    public function __construct(
+        private readonly ProviderAmqpEndpoint $endpoint,
+        private readonly WorkerHeartbeat $heartbeats,
+    ) {}
 
     public function consume(MessageIntake $intake, string $url, string $exchange, bool $once): void
+    {
+        $failures = 0;
+        while (true) {
+            $started = hrtime(true);
+            try {
+                $this->consumeConnection($intake, $url, $exchange, $once);
+
+                return;
+            } catch (AMQPConnectionClosedException | AMQPDataReadException | AMQPIOException | AMQPSocketException | AMQPTimeoutException | DeliveryFailure $error) {
+                $temporary = match (true) {
+                    $error instanceof DeliveryFailure => $error->retry || $error->uncertain,
+                    $error instanceof AMQPConnectionClosedException => ! in_array($error->getCode(), [403, 404, 530], true),
+                    default => true,
+                };
+                if (hrtime(true) - $started >= 60_000_000_000) {
+                    $failures = 0;
+                }
+                if ($once || ! $temporary || $failures === 4) {
+                    throw $error;
+                }
+                $delay = 2 ** $failures++;
+                logger()->warning('RabbitMQ consumer reconnect scheduled.', [
+                    'error_class' => $error::class, 'attempt' => $failures, 'delay_seconds' => $delay,
+                ]);
+                // The failed connection is closed before waiting, so broker deliveries can be requeued.
+                usleep(($delay * 1000 + random_int(0, 250)) * 1000);
+            }
+        }
+    }
+
+    private function consumeConnection(MessageIntake $intake, string $url, string $exchange, bool $once): void
     {
         $connection = $this->connect($url);
         try {
@@ -56,6 +95,9 @@ final class RabbitMq
             });
 
             while ($channel->is_consuming()) {
+                if (! $once) {
+                    $this->heartbeats->tick('consumer');
+                }
                 try {
                     $channel->wait(null, false, $once ? 10 : 5);
                 } catch (AMQPTimeoutException) {
@@ -126,6 +168,94 @@ final class RabbitMq
             ]));
         } finally {
             $this->close($connection);
+        }
+    }
+
+    /** @return array<string, int|null> */
+    public function deadLetterCounts(string $url, string $exchange): array
+    {
+        $connection = $this->connect($url);
+        try {
+            $counts = [];
+            foreach (['failed', 'invalid', ...array_map(fn (int $delay) => 'retry.'.$delay.'s', self::RETRY_DELAYS)] as $suffix) {
+                $channel = $connection->channel();
+                try {
+                    [, $count] = $channel->queue_declare($exchange.'.'.$suffix, passive: true);
+                    $counts[$suffix] = $count;
+                } catch (AMQPProtocolChannelException $error) {
+                    if ($error->getCode() !== 404) {
+                        throw $error;
+                    }
+                    $counts[$suffix] = null;
+                } finally {
+                    if ($channel->is_open()) {
+                        $channel->close();
+                    }
+                }
+            }
+
+            return $counts;
+        } finally {
+            $this->close($connection);
+        }
+    }
+
+    public function replayFailed(string $url, string $exchange): bool
+    {
+        return $this->handleFailed($url, $exchange, quarantine: false);
+    }
+
+    public function quarantineFailed(string $url, string $exchange): bool
+    {
+        return $this->handleFailed($url, $exchange, quarantine: true);
+    }
+
+    private function handleFailed(string $url, string $exchange, bool $quarantine): bool
+    {
+        $connection = $this->connect($url);
+        try {
+            $channel = $connection->channel();
+            $message = $channel->basic_get($exchange.'.failed');
+            if ($message === null) {
+                return false;
+            }
+
+            try {
+                $this->validateReplay($message);
+            } catch (ValidationException $error) {
+                if (! $quarantine) {
+                    throw $error;
+                }
+                $this->forwardIntake($connection, $exchange.'.invalid', $message, ['signal-intake-reason' => 'replay_validation']);
+                $message->ack();
+
+                return true;
+            }
+
+            if ($quarantine) {
+                throw ValidationException::withMessages(['queue' => 'У пакета есть стабильные eventId. Используйте повторную обработку.']);
+            }
+            $this->forwardIntake($connection, $exchange, $message, ['signal-intake-replayed' => true]);
+            $message->ack();
+
+            return true;
+        } finally {
+            // Any failed operation leaves the original unacknowledged.
+            $this->close($connection);
+        }
+    }
+
+    private function validateReplay(AMQPMessage $message): void
+    {
+        $notifications = JsonPayload::objects($message->getBody());
+        if ($notifications === []) {
+            throw ValidationException::withMessages(['queue' => 'Пакет пуст. Переместите его в invalid.']);
+        }
+        foreach ($notifications as $notification) {
+            $event = $notification->eventId ?? null;
+            if (! is_string($event) || trim($event) === '' || mb_strlen($event) > 200) {
+                throw ValidationException::withMessages(['queue' => 'У пакета нет допустимого стабильного eventId. Переместите его в invalid.']);
+            }
         }
     }
 

@@ -15,7 +15,8 @@ return Application::configure(basePath: dirname(__DIR__))
     )
     ->withMiddleware(function (\Illuminate\Foundation\Configuration\Middleware $middleware): void {
         $middleware->api(append: ['throttle:signal-api', \App\Http\ApiAccess::class]);
-        $middleware->trustProxies(headers: Request::HEADER_X_FORWARDED_FOR);
+        $middleware->append(\App\Http\AdminSecurityHeaders::class);
+        $middleware->trustProxies(headers: Request::HEADER_X_FORWARDED_FOR | Request::HEADER_X_FORWARDED_PROTO);
         $middleware->trimStrings(except: [fn (Request $request) => $request->is('api/*')]);
         $middleware->convertEmptyStringsToNull(except: [fn (Request $request) => $request->is('api/*')]);
     })

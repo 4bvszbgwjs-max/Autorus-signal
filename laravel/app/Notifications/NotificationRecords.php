@@ -25,6 +25,17 @@ final class NotificationRecords
                     $rules['scenario_id'] = 'nullable|uuid';
                 }
                 $data = Validator::make($input, $rules)->validate();
+                if (isset($data['type'])) {
+                    $data['type'] = (int) $data['type'];
+                }
+                if ($current->status !== NotificationStatus::NEW->value) {
+                    if (array_key_exists('type', $data) && $data['type'] !== $current->type) {
+                        throw ValidationException::withMessages(['type' => 'Тип уведомления зафиксирован после подготовки отправок.']);
+                    }
+                    if (isset($data['status']) && (int) $data['status'] === NotificationStatus::NEW->value) {
+                        throw ValidationException::withMessages(['status' => 'Подготовленное уведомление нельзя вернуть в очередь подготовки.']);
+                    }
+                }
                 foreach (['metadata', 'channels', 'tags'] as $field) {
                     if (array_key_exists($field, $data)) {
                         $data[$field] = json_encode($data[$field], JSON_THROW_ON_ERROR);
@@ -36,17 +47,28 @@ final class NotificationRecords
                 if ($data['isDeleted'] ?? false) {
                     $this->lockIdleSendingsForMessages(Resource::Sending->query()->where('message', $id));
                 }
+                if ($current->status === NotificationStatus::NEW->value
+                    && array_intersect_key($data, ['type' => true, 'scenario_id' => true, 'status' => true]) !== []) {
+                    $routing = array_intersect_key($data, ['type' => true, 'scenario_id' => true]);
+                    if (MarketingDelivery::requiresConsent($current)
+                        || MarketingDelivery::requiresConsent((object) array_replace((array) $current, $routing))) {
+                        Resource::Sending->query()->where('message', $id)->where('requiresMarketingConsent', false)
+                            ->update(['requiresMarketingConsent' => true]);
+                    }
+                }
                 (clone $query)->update([...$data, 'updatedAt' => now()]);
 
                 return Resource::Message->serialize($query->first());
             }, 3);
         } catch (UniqueConstraintViolationException $exception) {
-            $field = str_contains($exception->errorInfo[2] ?? '', 'messages_eventid_unique') ? 'eventId' : 'uuid';
+            $detail = $exception->errorInfo[2] ?? '';
+            $field = str_contains($detail, 'messages_eventid_unique') || str_contains($detail, 'notification_event_receipts_pkey')
+                ? 'eventId' : 'uuid';
             throw ValidationException::withMessages([$field => 'This value is already in use.']);
         }
     }
 
-    public function saveSending(array $input, ?int $id = null, bool $replace = false): array
+    public function saveSending(array $input, ?int $id = null, bool $replace = false, bool $restoreMarketingConsent = false): array
     {
         $required = $id === null || $replace ? 'required' : 'sometimes|required';
         $data = Validator::make($input, [
@@ -62,6 +84,10 @@ final class NotificationRecords
             'isDeleted' => 'boolean',
         ])->validate();
 
+        if ($restoreMarketingConsent) {
+            $data['requiresMarketingConsent'] = true;
+        }
+
         return DB::transaction(function () use ($data, $id): array {
             $now = now();
             if ($id === null) {
@@ -70,6 +96,7 @@ final class NotificationRecords
                     $this->lockMessages([$parent], $parent);
                 }
                 $id = Resource::Sending->query()->insertGetId($data + [
+                    'requiresMarketingConsent' => $parent !== null && $this->hasMarketingParent([$parent]),
                     'uuid' => '',
                     'expire' => $now->copy()->addDay(),
                     'mustBeSend' => $now,
@@ -81,8 +108,9 @@ final class NotificationRecords
                 }
             } else {
                 $query = Resource::Sending->query()->where('id', $id);
-                $affectsStatus = array_intersect_key($data, array_flip(['message', 'isDeleted', 'status'])) !== [];
-                if ($affectsStatus) {
+                // Preparation deduplicates routes while holding the message lock.
+                $locksParent = array_intersect_key($data, array_flip(['message', 'isDeleted', 'status', 'channel', 'destination'])) !== [];
+                if ($locksParent) {
                     $previous = (clone $query)->first(['message']) ?? abort(404);
                     $nextParent = array_key_exists('message', $data) ? $data['message'] : $previous->message;
                     $nextParent = $nextParent === null ? null : (int) $nextParent;
@@ -92,12 +120,15 @@ final class NotificationRecords
                 }
                 $row = (clone $query)->lockForUpdate()->first() ?? abort(404);
                 abort_if($row->claimedAt !== null, 409);
-                if ($affectsStatus) {
+                if ($locksParent) {
                     // The sending may have been reassigned while waiting for the parent locks.
                     abort_if($row->message !== $previous->message, 409);
+                    if ($nextParent !== $row->message && ! $row->requiresMarketingConsent && $this->hasMarketingParent($parents->all())) {
+                        $data['requiresMarketingConsent'] = true;
+                    }
                 }
                 $query->update([...$data, 'updatedAt' => $now]);
-                if ($affectsStatus && ($nextParent !== $row->message
+                if ($locksParent && ($nextParent !== $row->message
                     || (array_key_exists('isDeleted', $data) && (bool) $data['isDeleted'] !== $row->isDeleted)
                     || (isset($data['status']) && (int) $data['status'] !== $row->status))) {
                     DeliverSendings::refreshMessages($parents->all());
@@ -119,7 +150,15 @@ final class NotificationRecords
 
         DB::transaction(function () use ($query, $id): void {
             abort_if((clone $query)->lockForUpdate()->first() === null, 404);
-            $this->lockIdleSendingsForMessages(Resource::Sending->query()->where('message', $id));
+            $sendings = Resource::Sending->query()->where('message', $id);
+            $this->lockIdleSendingsForMessages($sendings);
+            // Finish pending children before the foreign key detaches them.
+            $sendings->whereIn('status', [NotificationStatus::NEW->value, NotificationStatus::READY->value])->update([
+                'status' => NotificationStatus::UNSENT->value,
+                'deliveryError' => 'message_deleted',
+                'retryAt' => null,
+                'updatedAt' => now(),
+            ]);
             $query->delete();
         }, 3);
     }
@@ -156,6 +195,12 @@ final class NotificationRecords
         $claimed = DB::query()->fromSub($locked, 'locked_sendings')
             ->selectRaw('count(*) filter (where "claimedAt" is not null) as claimed')->first()->claimed;
         abort_if($claimed > 0, 409);
+    }
+
+    private function hasMarketingParent(array $ids): bool
+    {
+        return Resource::Message->query()->whereIntegerInRaw('id', $ids)->get(['status', 'type', 'scenario_id'])
+            ->contains(static fn (object $message): bool => MarketingDelivery::requiresConsent($message));
     }
 
     private function lockMessages(array $ids, ?int $requiredId = null): Collection

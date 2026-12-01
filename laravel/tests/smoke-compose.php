@@ -161,6 +161,41 @@ try {
         || $channel->basic_get($recoveryExchange, true) !== null) {
         throw new RuntimeException('The exhausted message was not moved to the failed queue after four attempts.');
     }
+    $failures = 0;
+    $rabbit->publish($url, '', $recoveryExchange.'.failed', ['eventId' => 'replayed-intake'], 'replayed-intake');
+    if ($rabbit->deadLetterCounts($url, $recoveryExchange)['failed'] !== 1
+        || ! $rabbit->replayFailed($url, $recoveryExchange) || $rabbit->replayFailed($url, $recoveryExchange)) {
+        throw new RuntimeException('The dead-letter queue did not confirm and remove its replayed delivery.');
+    }
+    $rabbit->consume($intake, $url, $recoveryExchange, once: true);
+    if (DB::table('messages')->where('eventId', 'replayed-intake')->count() !== 1) {
+        throw new RuntimeException('The replayed dead-letter message was not persisted once.');
+    }
+    $rabbit->publish($url, '', $recoveryExchange.'.failed', ['subject' => 'Missing idempotency key'], 'unsafe-replay');
+    try {
+        $rabbit->replayFailed($url, $recoveryExchange);
+        throw new RuntimeException('Expected unsafe replay to fail.');
+    } catch (\Illuminate\Validation\ValidationException) {
+        if ($rabbit->deadLetterCounts($url, $recoveryExchange)['failed'] !== 1) {
+            throw new RuntimeException('An unsafe replay lost its original message.');
+        }
+    }
+
+    $rabbit->publish($url, '', $recoveryExchange.'.failed', ['eventId' => 'next-safe-replay'], 'next-safe-replay');
+    if (! $rabbit->quarantineFailed($url, $recoveryExchange)) {
+        throw new RuntimeException('The incompatible head packet could not be moved to quarantine.');
+    }
+    $quarantined = $channel->basic_get($recoveryExchange.'.invalid', true);
+    if ($quarantined?->get('message_id') !== 'unsafe-replay'
+        || $quarantined->get('application_headers')->getNativeData()['signal-intake-reason'] !== 'replay_validation'
+        || ! $rabbit->replayFailed($url, $recoveryExchange)) {
+        throw new RuntimeException('Quarantine dropped the packet or left the valid packet blocked.');
+    }
+    $rabbit->consume($intake, $url, $recoveryExchange, once: true);
+    if (DB::table('messages')->where('eventId', 'next-safe-replay')->count() !== 1) {
+        throw new RuntimeException('The packet behind the quarantined payload did not reach intake.');
+    }
+
     $sqlstate = '3D000';
     $failures = 1;
     $attempts = 0;
@@ -216,6 +251,33 @@ try {
         || DB::table('sendings')->where('message', $message->id)->count() !== 1) {
         throw new RuntimeException('The broker replay did not yield exactly one delivery.');
     }
+    $burst = array_map(fn (int $index) => array_replace($notification, [
+        'eventId' => 'compose-burst-'.$index,
+        'content' => 'Synthetic burst '.$index,
+    ]), range(1, 50));
+    $events = array_column($burst, 'eventId');
+    $started = microtime(true);
+    $rabbit->publish($url, $incomingExchange, '', $burst, 'compose-burst');
+    $sentQuery = DB::table('messages')->whereIn('eventId', $events)->where('status', 3);
+    do {
+        $sent = (clone $sentQuery)->pluck('uuid')->all();
+        if (count($sent) === count($burst)) {
+            break;
+        }
+        usleep(200_000);
+    } while (microtime(true) - $started < 45);
+    $received = [];
+    while (($item = $channel->basic_get($outgoingExchange, true)) !== null) {
+        $payload = json_decode($item->getBody(), true, flags: JSON_THROW_ON_ERROR);
+        $received[] = $payload[0]['uuid'];
+    }
+    sort($sent);
+    sort($received);
+    if (count($sent) !== count($burst) || $sent !== $received) {
+        throw new RuntimeException('The burst was not delivered exactly once per synthetic notification.');
+    }
+    printf("Delivered %d synthetic notifications in %.2f seconds.\n", count($burst), microtime(true) - $started);
+
     $connection->close();
     echo "Compose delivery smoke test passed.\n";
 } catch (Throwable $error) {

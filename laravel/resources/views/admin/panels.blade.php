@@ -1,3 +1,63 @@
+@if ($panel === 'dead-letters')
+    <div class="heading"><h1>Очереди ошибок</h1></div>
+    <section class="card">
+        @if ($counts === null)
+            <p>Очереди RabbitMQ недоступны.</p>
+        @else
+            <table>
+                <thead><tr><th>Очередь</th><th>Ожидают обработки</th></tr></thead>
+                <tbody>
+                    @foreach ($counts as $queue => $count)
+                        <tr><td>{{ $queue }}</td><td>{{ $count ?? 'Не создана' }}</td></tr>
+                    @endforeach
+                </tbody>
+            </table>
+            <form method="post" action="{{ route('admin.dead-letters.replay') }}" data-confirm="Поставить следующий пакет из failed на повторную обработку?">
+                @csrf
+                <button class="button primary" type="submit" @disabled(!($counts['failed'] ?? 0))>Повторить следующий пакет</button>
+            </form>
+            <form method="post" action="{{ route('admin.dead-letters.quarantine') }}" data-confirm="Переместить следующий пакет без допустимого eventId в invalid?">
+                @csrf
+                <button class="button" type="submit" @disabled(!($counts['failed'] ?? 0))>Перенести неподходящий пакет в invalid</button>
+            </form>
+        @endif
+    </section>
+@elseif ($panel === 'templates')
+    <div class="heading"><h1>Шаблоны уведомлений</h1></div>
+    @if ($canEdit)
+        <section class="card form-card">
+            <h2>Новая версия</h2>
+            <form method="post" action="{{ route('admin.templates.publish') }}">
+                @csrf
+                <div class="fields">
+                    <div><label for="template-code">Код</label><input id="template-code" name="code" maxlength="64" pattern="[A-Za-z0-9_-]+" required value="{{ old('code') }}"></div>
+                    <div><label for="template-locale">Язык</label><input id="template-locale" name="locale" maxlength="35" required value="{{ old('locale', 'ru') }}"></div>
+                    <div><label for="template-subject">Тема</label><input id="template-subject" name="subject" maxlength="200" value="{{ old('subject') }}"></div>
+                    <div><label for="template-short">Короткий текст</label><input id="template-short" name="shortContent" maxlength="200" value="{{ old('shortContent') }}"></div>
+                    <div class="field wide"><label for="template-content">Текст</label><textarea id="template-content" name="content">{{ old('content') }}</textarea></div>
+                    <div class="field wide"><label for="template-html">HTML</label><textarea id="template-html" name="htmlContent">{{ old('htmlContent') }}</textarea></div>
+                </div>
+                <button class="button primary" type="submit">Опубликовать версию</button>
+            </form>
+        </section>
+    @endif
+    <section class="card">
+        <table>
+            <thead><tr><th>Код</th><th>Язык</th><th>Версия</th><th>Тема</th></tr></thead>
+            <tbody>
+                @forelse ($templates as $template)
+                    <tr><td>{{ $template->code }}</td><td>{{ $template->locale }}</td><td>{{ $template->version }}</td><td>{{ $template->subject }}</td></tr>
+                @empty
+                    <tr><td colspan="4">Шаблонов пока нет.</td></tr>
+                @endforelse
+            </tbody>
+        </table>
+        <footer class="pagination">
+            @if ($templates->previousPageUrl()) <a href="{{ $templates->previousPageUrl() }}">Назад</a> @endif
+            @if ($templates->nextPageUrl()) <a href="{{ $templates->nextPageUrl() }}">Далее</a> @endif
+        </footer>
+    </section>
+@else
 <div class="heading">
     <h1>{{ $panelTitle }}</h1>
     @if ($panel === 'accounts')
@@ -90,9 +150,10 @@
             $pages = $panel === 'accounts' ? $accounts : $audit;
         @endphp
         <footer class="pagination">
-            <span>Страница {{ $pages->currentPage() }} из {{ $pages->lastPage() }}</span>
             @if ($pages->previousPageUrl()) <a href="{{ $pages->previousPageUrl() }}">Назад</a> @endif
             @if ($pages->nextPageUrl()) <a href="{{ $pages->nextPageUrl() }}">Далее</a> @endif
         </footer>
     </section>
+@endif
+
 @endif

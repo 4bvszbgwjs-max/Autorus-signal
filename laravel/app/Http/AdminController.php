@@ -6,6 +6,8 @@ use App\Admin\AdminAccounts;
 use App\Notifications\AdminSpreadsheet;
 use App\Notifications\AdminTransfer;
 use App\Notifications\Directory;
+use App\Notifications\MarketingDelivery;
+use App\Notifications\MarketingOptOutLink;
 use App\Notifications\Resource;
 use App\Notifications\ScenarioRouting;
 use Illuminate\Http\Request;
@@ -27,9 +29,16 @@ final class AdminController
 
     public function authenticate(Request $request, AdminAccounts $accounts)
     {
-        $credentials = $request->validate(['login' => 'nullable|string|max:64', 'password' => 'required|string|max:1024']);
-        if (! $accounts->authenticate($request, $credentials['login'] ?? null, $credentials['password'])) {
+        $credentials = $request->validate(['login' => 'nullable|string|max:64', 'password' => 'required|string|max:1024', 'code' => 'nullable|digits:6']);
+        if (! $accounts->authenticate($request, $credentials['login'] ?? null, $credentials['password'], $credentials['code'] ?? null)) {
+            AdminAccounts::audit('anonymous', 'login_failed', 'account');
+
             return back()->withErrors(['password' => 'Неверные данные для входа.']);
+        }
+
+        $actor = $accounts->identity($request);
+        if ($actor?->login === 'legacy') {
+            AdminAccounts::audit('legacy', 'login', 'account');
         }
 
         return redirect()->route('admin.directory', ['resource' => 'channel']);
@@ -60,20 +69,29 @@ final class AdminController
             && is_string($status) && preg_match('/^[0-8]$/D', $status)) {
             $query->where('status', (int) $status);
         }
-        $rows = ($type === Resource::EventLog ? $query->cursorPaginate(25) : $query->paginate(25))
-            ->withQueryString()->through(fn (object $row) => $this->present($type, $row));
+        if (in_array($type, [Resource::EventLog, Resource::Message, Resource::Sending], true)) {
+            $token = $request->query('cursor');
+            $cursor = RecordCursor::decode($token);
+            abort_if($token !== null && $cursor === null, 404);
+            $rows = $query->cursorPaginate(25, cursor: $cursor);
+        } else {
+            $rows = $query->paginate(25);
+        }
+        $rows->withQueryString()->through(fn (object $row) => $this->present($type, $row));
 
         return view('admin', ['resource' => $type, 'rows' => $rows]);
     }
 
-    public function form(Request $request, Directory $directory, string $resource, ?string $key = null)
+    public function form(Request $request, Directory $directory, MarketingOptOutLink $optOutLinks, string $resource, ?string $key = null)
     {
         $type = Resource::from($resource);
+        $record = $key === null ? null : $directory->find($type, $key);
 
         return view('admin', [
             'resource' => $type,
             'key' => $key,
-            'record' => $key === null ? [] : $this->present($type, $directory->find($type, $key)),
+            'record' => $record === null ? [] : $this->present($type, $record),
+            'unsubscribeUrl' => $type === Resource::Recipient && $record !== null ? $optOutLinks->issue($record->id) : null,
             'scenarioChannels' => $type === Resource::Scenario ? $this->scenarioChannels() : [],
         ]);
     }
@@ -103,7 +121,12 @@ final class AdminController
         if (! ($record['isDeleted'] ?? false)) {
             $first = json_decode(json_encode($record['channelsFirstOf'] ?? [], JSON_THROW_ON_ERROR), true, flags: JSON_THROW_ON_ERROR);
             $every = json_decode(json_encode($record['channelsEveryOf'] ?? [], JSON_THROW_ON_ERROR), true, flags: JSON_THROW_ON_ERROR);
-            $rules = $routing->selectChannels($first, $every, $recipient, $available, $metadata);
+            $allowsDestination = (int) ($record['messageType'] ?? 0) === MarketingDelivery::TYPE
+                ? static fn (string $sender, string $destination): bool =>
+                    MarketingDelivery::denial($recipient, $sender, $destination) === null
+                    && ! MarketingDelivery::isAddressOptedOut($sender, $destination)
+                : null;
+            $rules = $routing->selectChannels($first, $every, $recipient, $available, $metadata, $allowsDestination);
             foreach ($rules as $code => $rule) {
                 $selection[] = [
                     'code' => $code,
@@ -112,7 +135,8 @@ final class AdminController
             }
         }
 
-        return $response->with('scenario_preview', $selection);
+        return $response->with('scenario_preview', $selection)
+            ->with('scenario_preview_unsubscribed', (int) ($record['messageType'] ?? 0) === MarketingDelivery::TYPE && $recipient->isSubscribe === false);
     }
 
     private function scenarioChannels()
@@ -166,7 +190,7 @@ final class AdminController
             echo "[\n";
             $separator = '';
             foreach ($type->query()->lazyById(250, $type->key()) as $row) {
-                echo $separator.json_encode($type->serialize($row), JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+                echo $separator.json_encode(AdminTransfer::exportRecord($type, $row), JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
                 $separator = ",\n";
             }
             echo "\n]\n";

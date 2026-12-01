@@ -25,9 +25,9 @@ final class AdminSpreadsheet
 
     private const XLSX_MAX_CELL_LENGTH = 32_767;
 
-    private const JSON_FIELDS = ['config', 'channelsFirstOf', 'channelsEveryOf', 'channels', 'tags', 'metadata'];
+    private const JSON_FIELDS = ['config', 'channelsFirstOf', 'channelsEveryOf', 'channels', 'tags', 'metadata', 'quietHours'];
 
-    private const BOOL_FIELDS = ['isDeleted', 'isConfirmed', 'isPhoneConfirmed', 'isSubscribe', 'byDefault'];
+    private const BOOL_FIELDS = ['isDeleted', 'isConfirmed', 'isPhoneConfirmed', 'isSubscribe', 'byDefault', 'templateSnapshot', 'requiresMarketingConsent'];
 
     private const CSV_ESCAPE = '/^(?:[\x00-\x20]*[=+@\-＝＋－＠]|[\t\r\n\x27])/u';
 
@@ -139,9 +139,9 @@ final class AdminSpreadsheet
         return match ($resource) {
             Resource::Channel => ['id', 'code', 'name', 'sender', 'config'],
             Resource::Scenario => ['id', 'uuid', 'title', 'description', 'messageType', 'channelsFirstOf', 'channelsEveryOf', 'byDefault'],
-            Resource::Recipient => ['id', 'phone', 'name', 'email', 'applicationFirebaseToken', 'isSubscribe', 'isConfirmed', 'isPhoneConfirmed', 'telegramChatId'],
-            Resource::Message => ['id', 'uuid', 'eventId', 'expire', 'mustBeSend', 'subject', 'recipientId', 'content', 'shortContent', 'htmlContent', 'status', 'type', 'channels', 'tags', 'metadata', 'scenario_id'],
-            Resource::Sending => ['id', 'uuid', 'expire', 'mustBeSend', 'subject', 'content', 'destination', 'channel', 'status', 'message'],
+            Resource::Recipient => ['id', 'phone', 'name', 'email', 'applicationFirebaseToken', 'isSubscribe', 'isConfirmed', 'isPhoneConfirmed', 'telegramChatId', 'quietHours'],
+            Resource::Message => ['id', 'uuid', 'eventId', 'expire', 'mustBeSend', 'subject', 'recipientId', 'content', 'shortContent', 'htmlContent', 'status', 'type', 'channels', 'tags', 'metadata', 'scenario_id', 'templateCode', 'templateLocale', 'templateVersion', 'templateSnapshot'],
+            Resource::Sending => ['id', 'uuid', 'expire', 'mustBeSend', 'subject', 'content', 'destination', 'channel', 'status', 'message', 'requiresMarketingConsent'],
             Resource::EventLog => ['id', 'timestamp', 'event', 'initiator', 'tracing', 'level'],
         };
     }
@@ -151,7 +151,7 @@ final class AdminSpreadsheet
         $columns = $this->headers($resource);
         yield $columns;
         foreach ($resource->query()->lazyById(250, $resource->key()) as $row) {
-            $record = $resource->serialize($row);
+            $record = AdminTransfer::exportRecord($resource, $row);
             yield array_map(static function (string $name) use ($record) {
                 $value = $record[$name] ?? null;
                 if ($value !== null && in_array($name, ['id', 'message'], true)) {

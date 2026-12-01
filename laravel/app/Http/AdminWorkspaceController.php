@@ -56,11 +56,15 @@ final class AdminWorkspaceController
         return $number;
     }
 
-    public function audit()
+    public function audit(Request $request)
     {
+        $token = $request->query('cursor');
+        $cursor = RecordCursor::decode($token);
+        abort_if($token !== null && $cursor === null, 404);
+
         return view('admin', [
             'resource' => null, 'panel' => 'audit', 'panelTitle' => 'Журнал действий',
-            'audit' => DB::table('admin_audit')->orderByDesc('id')->paginate(25),
+            'audit' => DB::table('admin_audit')->orderByDesc('id')->cursorPaginate(25, cursor: $cursor),
         ]);
     }
 

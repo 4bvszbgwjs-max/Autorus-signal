@@ -6,21 +6,13 @@ use Illuminate\Support\Collection;
 
 final class ScenarioRouting
 {
-    private const DESTINATION = [
-        'notices' => 'phone',
-        'builtinEmail' => 'email',
-        'smsIdgtl' => 'phone',
-        'emailRetailRocket' => 'email',
-        'pushFirebase' => 'applicationFirebaseToken',
-        'telegram' => 'telegramChatId',
-    ];
-
-    public function selectChannels(array $first, array $every, ?object $recipient, Collection $available, array $metadata): array
+    public function selectChannels(array $first, array $every, ?object $recipient, Collection $available, array $metadata, ?callable $allowsDestination = null): array
     {
         $chosen = [];
         foreach ($first as $rule) {
             if ($rule['isActive'] && $available->has($rule['channel']) && $this->matches($rule, $recipient)
-                && $this->destination($metadata, $recipient, $rule, $available->get($rule['channel'])) !== null) {
+                && ($destination = $this->destination($metadata, $recipient, $rule, $available->get($rule['channel']))) !== null
+                && ($allowsDestination === null || $allowsDestination($available->get($rule['channel']), $destination))) {
                 $chosen[$rule['channel']] = $rule;
                 break;
             }
@@ -29,7 +21,12 @@ final class ScenarioRouting
         foreach ($every as $rule) {
             if ($rule['isActive'] && $available->has($rule['channel']) && $this->matches($rule, $recipient)) {
                 $code = $rule['channel'];
-                if (isset($chosen[$code]) && $this->destination($metadata, $recipient, $rule, $available->get($code)) === null) {
+                if ($allowsDestination !== null) {
+                    $destination = $this->destination($metadata, $recipient, $rule, $available->get($code));
+                    if ($destination === null || ! $allowsDestination($available->get($code), $destination)) {
+                        continue;
+                    }
+                } elseif (isset($chosen[$code]) && $this->destination($metadata, $recipient, $rule, $available->get($code)) === null) {
                     continue;
                 }
                 $chosen[$code] = $rule;
@@ -62,7 +59,7 @@ final class ScenarioRouting
     public function destination(array $metadata, ?object $recipient, array $rule, string $sender): ?string
     {
         $path = $rule['destinationFieldPath'] ?? '';
-        $field = $rule['destinationField'] ?? self::DESTINATION[$sender] ?? '';
+        $field = $rule['destinationField'] ?? (is_string($sender) ? ProviderKind::tryFrom($sender)?->destinationField() : null) ?? '';
         $value = $recipient?->{$field};
         if ($path !== '') {
             $value = $metadata;

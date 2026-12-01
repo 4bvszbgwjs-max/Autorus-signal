@@ -2,6 +2,7 @@
 
 namespace App\Http;
 
+use App\Notifications\ProviderKind;
 use Illuminate\Http\JsonResponse;
 
 final class OpenApiController
@@ -29,6 +30,14 @@ final class OpenApiController
                     503 => ['description' => 'PostgreSQL is unavailable'],
                 ],
             ]],
+            '/ready/workers' => ['get' => [
+                'operationId' => 'getWorkerReadiness',
+                'security' => [],
+                'responses' => [
+                    200 => ['description' => 'Configured worker groups have recent heartbeats, or worker checks are disabled'],
+                    503 => ['description' => 'A worker group heartbeat is missing or stale, or PostgreSQL is unavailable'],
+                ],
+            ]],
             '/metrics' => ['get' => [
                 'operationId' => 'getMetrics',
                 'security' => (string) config('homer.metrics_token') !== '' ? [['metricsBearerAuth' => []]] : [],
@@ -42,6 +51,14 @@ final class OpenApiController
             $base = '/api/v1/'.$resource.'/';
             $id = $resource === 'channel' ? 'code' : 'id';
             $paths[$base]['get'] = [...$this->operation('list_'.$resource, 200), 'parameters' => $pagination];
+            if (in_array($resource, ['message', 'sending'], true)) {
+                array_push($paths[$base]['get']['parameters'],
+                    ['name' => 'pagination', 'in' => 'query', 'schema' => ['type' => 'string', 'enum' => ['cursor']],
+                        'description' => 'Cursor mode returns meta.limit, meta.next_cursor and meta.previous_cursor without counting all matches.'],
+                    ['name' => 'cursor', 'in' => 'query', 'schema' => ['type' => 'string', 'maxLength' => 200],
+                        'description' => 'An opaque cursor returned by the preceding request. Retain all filters. Do not combine with page.'],
+                );
+            }
             $detail = $base.'{'.$id.'}/';
             $paths[$detail] = [
                 'parameters' => [[
@@ -60,17 +77,31 @@ final class OpenApiController
             $create = $resource === 'message'
                 ? ['oneOf' => [$input, ['type' => 'array', 'items' => $input]]]
                 : $input;
-            $paths[$base]['post'] = $this->operation('create_'.$resource, $resource === 'message' ? 200 : 201, $create);
+            $paths[$base]['post'] = $this->operation('create_'.$resource, $resource === 'message' ? 200 : 201, $create, $resource === 'sending' ? [409, 410] : []);
             if ($resource === 'message') {
-                $paths[$base]['post']['description'] = 'New notifications start at status 0. Omit status. The response data contains only created notifications. Meta reports submitted, created and duplicates. A conflict on UUID rolls back the entire request.';
+                $paths[$base]['post']['description'] = 'New notifications start at status 0. Omit status. The response data contains only created notifications in request order. Meta reports submitted, created and duplicates. A conflict on UUID rolls back the entire request.';
             }
             if ($resource === 'sending') {
-                $paths[$base]['post']['description'] = 'New sendings start at status 0. Omit status from the request.';
+                $paths[$base]['post']['description'] = 'New sendings start at status 0. Omit status from the request. '
+                    .'Reuse the same Idempotency-Key for retries of one manual sending.';
+                $paths[$base]['post']['parameters'][] = [
+                    'name' => 'Idempotency-Key', 'in' => 'header',
+                    'schema' => ['type' => 'string', 'pattern' => '^[A-Za-z0-9._:-]{1,128}$'],
+                ];
+                $paths[$base]['post']['responses'][200] = [
+                    ...$paths[$base]['post']['responses'][201],
+                    'description' => 'The sending already exists for this key. Returns its current record.',
+                ];
+                $paths[$base]['post']['responses'][409]['description'] = 'The key was already used with a different payload.';
+                $paths[$base]['post']['responses'][410]['description'] = 'The original sending was deleted. The key stays reserved.';
             }
             unset($input['required']);
             $paths[$detail]['patch'] = $this->operation('patch_'.$resource, 200, $input, [404, 409]);
             $paths[$detail]['put'] = $this->operation('replace_'.$resource, 200, $resource === 'sending' ? $this->input($resource) : $input, [404, 409]);
             $paths[$detail]['delete'] = $this->operation('delete_'.$resource, 204, errors: [404, 409]);
+            if ($resource === 'message') {
+                $paths[$detail]['delete']['description'] = 'Cancels pending sendings and preserves sending history. Returns 409 if a sending is being delivered.';
+            }
             if ($resource === 'channel') {
                 $paths[$detail]['delete']['description'] = 'Disables the channel while retaining delivery history. Set isDeleted to false to enable it.';
                 $paths[$base]['get']['description'] = 'Use code as the channel identifier. The legacy id field is deprecated.';
@@ -93,6 +124,8 @@ final class OpenApiController
                 $operation, 200, $operation === 'list_recipient_phones' ? null : $singleOrBatch, [409],
             );
         }
+        $paths['/api/v1/message/bulk/remove/']['patch']['description'] =
+            'Deletes matching messages and their sendings. Returns 409 if a sending is being delivered.';
         $paths['/api/v1/sending/status/']['patch']['description'] =
             'Accepts provider statuses 3 through 8. The legacy sending alias maps to sent (3). Queue statuses 0 through 2 are rejected.';
         $paths['/api/v1/sending/status/']['patch']['security'] = [['callbackBearerAuth' => []]];
@@ -103,6 +136,12 @@ final class OpenApiController
             'security' => [['bearerAuth' => []]],
             'paths' => $paths,
             'components' => [
+                'x-channel-providers' => array_map(static fn (ProviderKind $provider): array => [
+                    'code' => $provider->value,
+                    'name' => $provider->label(),
+                    'destinationField' => $provider->destinationField(),
+                    'configFields' => $provider->configFields(),
+                ], ProviderKind::cases()),
                 'securitySchemes' => [
                     'bearerAuth' => ['type' => 'http', 'scheme' => 'bearer'],
                     'callbackBearerAuth' => ['type' => 'http', 'scheme' => 'bearer', 'description' => 'Dedicated provider callback token.'],
@@ -140,9 +179,14 @@ final class OpenApiController
             'channel' => ['config' => [...$object, 'nullable' => true, 'description' => 'Read responses return an empty object. On update use null to clear stored settings.']],
             'recipient' => [
                 'applicationFirebaseToken' => [...$text, 'nullable' => true, 'description' => 'Read responses return an empty string. On update use null to clear the stored token.'],
+                'quietHours' => ['type' => 'object', 'nullable' => true, 'required' => ['timezone', 'start', 'end'],
+                    'properties' => ['timezone' => $text, 'start' => $text, 'end' => $text]],
                 'telegramChatId' => [...$text, 'nullable' => true, 'description' => 'Telegram chat ID as a string or an @username supported by the Bot API.'],
             ],
             'message' => [
+                'templateCode' => [...$text, 'description' => 'Template code for rendering during intake.'],
+                'templateLocale' => [...$text, 'default' => 'ru'],
+                'templateVersion' => ['type' => 'integer', 'minimum' => 1, 'description' => 'Omit to use the latest version for the chosen locale.'],
                 'recipientId' => [...$text, 'description' => 'Optional when the delivery address is resolved from metadata.'],
                 'eventId' => $text,
                 'content' => [...$text, 'nullable' => true, 'description' => 'Maximum 256 KiB in UTF-8.'],

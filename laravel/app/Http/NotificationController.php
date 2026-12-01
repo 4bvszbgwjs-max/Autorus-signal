@@ -5,11 +5,13 @@ namespace App\Http;
 use App\Notifications\DeliverSendings;
 use App\Notifications\MessageIntake;
 use App\Notifications\NotificationRecords;
+use App\Notifications\NotificationStatus as Status;
 use App\Notifications\Resource;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\ValidationException;
 
 final class NotificationController
 {
@@ -20,6 +22,10 @@ final class NotificationController
         $resource = Resource::from($resource);
         $query = $resource->query();
         $rules = ['page' => 'integer|min:1', 'limit' => 'integer|min:1|max:1000'];
+        if (in_array($resource, [Resource::Message, Resource::Sending], true)) {
+            $rules['pagination'] = 'in:cursor';
+            $rules['cursor'] = 'string|max:200';
+        }
         foreach ($resource->filters() as $field) {
             $rules[$field] = match ($field) {
                 'id', 'status', 'type', 'message', 'messageType', 'level' => 'integer',
@@ -54,6 +60,26 @@ final class NotificationController
             $query->orderByDesc('timestamp')->orderByDesc('id');
         } else {
             $query->orderBy($resource->key());
+        }
+        if (($filters['pagination'] ?? null) === 'cursor' || isset($filters['cursor'])) {
+            $cursor = RecordCursor::decode($filters['cursor'] ?? null);
+            if (isset($filters['cursor']) && $cursor === null) {
+                throw ValidationException::withMessages(['cursor' => 'Invalid pagination cursor.']);
+            }
+            if (isset($filters['page'])) {
+                throw ValidationException::withMessages(['page' => 'Use either a page number or cursor pagination.']);
+            }
+
+            $result = $query->cursorPaginate($limit, cursor: $cursor);
+
+            return response()->json([
+                'meta' => [
+                    'limit' => $limit,
+                    'next_cursor' => $result->nextCursor()?->encode(),
+                    'previous_cursor' => $result->previousCursor()?->encode(),
+                ],
+                'data' => array_map($resource->serialize(...), $result->items()),
+            ]);
         }
         $result = $query->paginate($limit, page: $page);
         abort_if($page > $result->lastPage(), 404);
@@ -109,11 +135,17 @@ final class NotificationController
 
     public function updateSendingStatus(Request $request, NotificationRecords $records): JsonResponse
     {
-        $statuses = ['sent' => 3, 'sending' => 3, 'unsent' => 4, 'undelivered' => 5, 'delivered' => 7];
+        $statuses = [
+            'sent' => Status::SENT->value,
+            'sending' => Status::SENT->value,
+            'unsent' => Status::UNSENT->value,
+            'undelivered' => Status::UNDELIVERED->value,
+            'delivered' => Status::DELIVERED->value,
+        ];
         $items = $this->payload($request);
         foreach ($items as $key => $item) {
             $item = array_change_key_case($item, CASE_LOWER);
-            $status = $item['status'] ?? 7;
+            $status = $item['status'] ?? Status::DELIVERED->value;
             $items[$key] = [
                 'uuid' => $item['uuid'] ?? $item['messageuuid'] ?? null,
                 'channel' => $item['channel'] ?? null,
@@ -166,7 +198,9 @@ final class NotificationController
                 $status = (int) $item['status'];
                 $current = $changes[$sending->id]['status'] ?? $sending->status;
                 // Evaluate repeated entries in their original order against the locked or staged status.
-                if ($status < 8 && $current > ($status < 7 ? 6 : 7)) {
+                $blocksDowngrade = ($current >= Status::READ->value && $status < Status::READ->value)
+                    || ($current >= Status::DELIVERED->value && $status < Status::DELIVERED->value);
+                if ($blocksDowngrade) {
                     continue;
                 }
                 $changes[$sending->id] = ['id' => $sending->id, 'status' => $status];

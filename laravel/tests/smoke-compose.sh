@@ -10,7 +10,9 @@ unset POSTGRES_PASSWORD RABBITMQ_PASSWORD RMQ_CREATE_MESSAGE_EXCHANGE HOMER_PROV
 unset HOMER_CALLBACK_API_TOKEN HOMER_PROVIDER_SMTP_RELAYS HOMER_PROVIDER_AMQP_BROKERS
 unset HOMER_PROVIDER_AMQP_ALLOW_INTAKE_BROKER HOMER_METRICS_CACHE_SECONDS HOMER_METRICS_TOKEN
 unset DB_HOST DB_PORT DB_SSLMODE DB_SSLROOTCERT SESSION_DRIVER CACHE_STORE HOMER_API_RATE_LIMIT HOMER_CALLBACK_RATE_LIMIT
-unset HOMER_UNAUTHENTICATED_RATE_LIMIT HOMER_TRUSTED_PROXIES
+unset HOMER_UNAUTHENTICATED_RATE_LIMIT HOMER_TRUSTED_PROXIES HOMER_API_TOKEN_RATE_LIMIT HOMER_CALLBACK_TOKEN_RATE_LIMIT
+unset HOMER_ADMIN_REQUIRE_MFA
+unset HOMER_READINESS_WORKERS HOMER_WORKER_HEARTBEAT_TIMEOUT HOMER_EVENTLOG_RETENTION_DAYS HOMER_ADMIN_AUDIT_RETENTION_DAYS SESSION_COOKIE HOMER_ADMIN_ALLOWED_NETWORKS
 env_file="$(mktemp)"
 host_fixtures="$(mktemp)"
 chmod 600 "$env_file"
@@ -49,6 +51,8 @@ services:
   web:
     extra_hosts:
       - "public.provider.invalid.=93.184.216.34"
+      - "oauth2.googleapis.com.=93.184.216.34"
+      - "fcm.googleapis.com.=93.184.216.34"
       - "private.provider.invalid.=10.0.0.1"
       - "mixed.provider.invalid.=93.184.216.34"
       - "mixed.provider.invalid.=10.0.0.1"
@@ -57,8 +61,8 @@ services:
       - "multicast.provider.invalid.=224.0.0.1"
 YAML
 
-"${compose[@]}" up -d --wait --wait-timeout 120
-for service in web consumer scheduler; do
+"${compose[@]}" up -d --wait --wait-timeout 120 web consumer
+for service in web consumer; do
     test "$("${compose[@]}" exec -T "$service" id -u)" = 10001
 done
 ssl_mode='require "vendor/autoload.php"; echo (require "config/database.php")["connections"]["pgsql"]["sslmode"];'
@@ -69,7 +73,32 @@ printf 'Bundled PostgreSQL remains available locally and external PostgreSQL def
 "${compose[@]}" exec -T web php tests/delivery-regression.php
 "${compose[@]}" exec -T web php tests/admin-transfer-regression.php
 "${compose[@]}" exec -T web php tests/admin-access-regression.php
+"${compose[@]}" exec -T web php tests/delivery-concurrency-regression.php
+"${compose[@]}" exec -T web php tests/operations-regression.php
+# Migrations already succeeded above. Release the stopped test container before adding two workers.
+"${compose[@]}" rm -f migrate
+"${compose[@]}" up -d --no-deps --wait --wait-timeout 120 --scale delivery=2 scheduler delivery
+test "$("${compose[@]}" ps -q delivery | wc -l)" -eq 2
+for container in $("${compose[@]}" ps -q scheduler delivery); do
+    test "$(docker exec "$container" id -u)" = 10001
+done
 "${compose[@]}" exec -T web php < tests/smoke-compose.php
+"${compose[@]}" exec -T web curl -fsS --max-time 10 http://127.0.0.1:8000/ready/workers
+
+# A broker restart must recover the existing consumer process.
+consumer_id=$("${compose[@]}" ps -q consumer)
+restart_count=$(docker inspect -f '{{.RestartCount}}' "$consumer_id")
+"${compose[@]}" restart rabbitmq
+for attempt in {1..30}; do
+    if "${compose[@]}" exec -T rabbitmq rabbitmqctl -q list_consumers 2>/dev/null | grep '^homer\.message[[:space:]]' >/dev/null; then
+        break
+    fi
+    sleep 1
+done
+"${compose[@]}" exec -T rabbitmq rabbitmqctl -q list_consumers | grep '^homer\.message[[:space:]]' >/dev/null
+test "$(docker inspect -f '{{.RestartCount}}' "$consumer_id")" = "$restart_count"
+docker logs "$consumer_id" 2>&1 | grep 'consumer reconnect scheduled' >/dev/null
+printf 'The RabbitMQ consumer recovered in the same process after a broker restart.\n'
 
 # This stack has its own database. Stopping it must affect readiness, not liveness.
 "${compose[@]}" stop postgres
@@ -81,6 +110,6 @@ test "$ready_status" = 503
 printf 'Readiness returns 503 during a database outage and recovers after restart.\n'
 
 # Verify rollback and re-application of the release migrations on disposable data.
-"${compose[@]}" stop consumer scheduler
-"${compose[@]}" exec -T web php artisan migrate:rollback --step=4 --force --no-interaction
+"${compose[@]}" stop consumer scheduler delivery
+"${compose[@]}" exec -T web php artisan migrate:rollback --step=12 --force --no-interaction
 "${compose[@]}" exec -T web php artisan migrate --force --no-interaction

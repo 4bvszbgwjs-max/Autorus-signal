@@ -1,6 +1,6 @@
 x-homer: &homer
   image: ${HOMER_IMAGE:-homer-octane:local}
-  environment:
+  environment: &homer-environment
     APP_NAME: Авторусь Сигнал
     APP_ENV: ${APP_ENV:-production}
     APP_DEBUG: "false"
@@ -17,17 +17,26 @@ x-homer: &homer
     DB_USERNAME: homer
     DB_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
     SESSION_DRIVER: ${SESSION_DRIVER:-file}
+    SESSION_COOKIE: ${SESSION_COOKIE:-autorus_signal_session}
     CACHE_STORE: ${CACHE_STORE:-file}
     LOG_CHANNEL: stderr
     HOMER_API_TOKEN: ${HOMER_API_TOKEN:?Set HOMER_API_TOKEN}
     HOMER_CALLBACK_API_TOKEN: ${HOMER_CALLBACK_API_TOKEN:-}
     HOMER_API_RATE_LIMIT: ${HOMER_API_RATE_LIMIT:-600}
     HOMER_CALLBACK_RATE_LIMIT: ${HOMER_CALLBACK_RATE_LIMIT:-600}
+    HOMER_API_TOKEN_RATE_LIMIT: ${HOMER_API_TOKEN_RATE_LIMIT:-0}
+    HOMER_CALLBACK_TOKEN_RATE_LIMIT: ${HOMER_CALLBACK_TOKEN_RATE_LIMIT:-0}
     HOMER_UNAUTHENTICATED_RATE_LIMIT: ${HOMER_UNAUTHENTICATED_RATE_LIMIT:-60}
     HOMER_TRUSTED_PROXIES: ${HOMER_TRUSTED_PROXIES:-}
+    HOMER_ADMIN_ALLOWED_NETWORKS: ${HOMER_ADMIN_ALLOWED_NETWORKS:-}
+    HOMER_ADMIN_REQUIRE_MFA: ${HOMER_ADMIN_REQUIRE_MFA:-false}
     HOMER_ADMIN_PASSWORD_HASH: ${HOMER_ADMIN_PASSWORD_HASH:-}
     RMQ_BROKER_URL: amqp://homer:${RABBITMQ_PASSWORD:?Set a URL-safe RABBITMQ_PASSWORD}@rabbitmq:5672/%2F
     RMQ_CREATE_MESSAGE_EXCHANGE: ${RMQ_CREATE_MESSAGE_EXCHANGE:-homer.message}
+    HOMER_READINESS_WORKERS: ${HOMER_READINESS_WORKERS-scheduler,delivery,consumer}
+    HOMER_WORKER_HEARTBEAT_TIMEOUT: ${HOMER_WORKER_HEARTBEAT_TIMEOUT:-180}
+    HOMER_EVENTLOG_RETENTION_DAYS: ${HOMER_EVENTLOG_RETENTION_DAYS:-0}
+    HOMER_ADMIN_AUDIT_RETENTION_DAYS: ${HOMER_ADMIN_AUDIT_RETENTION_DAYS:-0}
     HOMER_PURGE_EXPIRED: ${HOMER_PURGE_EXPIRED:-false}
     HOMER_METRICS_CACHE_SECONDS: ${HOMER_METRICS_CACHE_SECONDS:-10}
     HOMER_METRICS_TOKEN: ${HOMER_METRICS_TOKEN:-}
@@ -111,8 +120,28 @@ services:
       rabbitmq:
         condition: service_healthy
 
+  delivery:
+    <<: *homer
+    entrypoint: ["php", "artisan"]
+    command: ["homer:deliver", "--watch", "--limit=10"]
+    healthcheck:
+      test: ["CMD", "php", "-r", "exit(str_contains(file_get_contents('/proc/1/cmdline'), 'homer:deliver') ? 0 : 1);"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    stop_grace_period: 90s
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
+
   scheduler:
     <<: *homer
+    environment:
+      <<: *homer-environment
+      HOMER_SCHEDULE_DELIVERY: "false"
     entrypoint: ["php", "artisan"]
     command: ["schedule:work"]
     healthcheck:

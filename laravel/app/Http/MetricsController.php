@@ -2,7 +2,8 @@
 
 namespace App\Http;
 
-use App\Notifications\Resource;
+use App\Notifications\DeliveryMetrics;
+use App\Notifications\NotificationStatus;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -10,7 +11,7 @@ use Symfony\Component\HttpFoundation\Response;
 
 final class MetricsController
 {
-    private const STATUSES = ['NEW', 'READY', 'QUEUED', 'SENT', 'UNSENT', 'UNDELIVERED', 'EXPIRED', 'DELIVERED', 'ARCHIVED'];
+    public function __construct(private readonly DeliveryMetrics $metrics) {}
 
     public function __invoke(Request $request): Response
     {
@@ -20,7 +21,7 @@ final class MetricsController
 
         $seconds = config('homer.metrics_cache_seconds');
         $body = $seconds > 0
-            ? Cache::remember('homer:metrics:v1', $seconds, $this->collectMetrics(...))
+            ? Cache::flexible('homer:metrics:v3', [$seconds, 6 * $seconds], $this->collectMetrics(...), ['seconds' => 60])
             : $this->collectMetrics();
 
         return response($body, 200, ['Content-Type' => 'text/plain; version=0.0.4; charset=utf-8']);
@@ -28,35 +29,44 @@ final class MetricsController
 
     private function collectMetrics(): string
     {
-        $sendings = DB::select(<<<'SQL'
-            SELECT channels.code AS channel, sendings.status, count(sendings.id) AS total
-            FROM channels
-            LEFT JOIN sendings ON sendings.channel = channels.code
-            GROUP BY GROUPING SETS ((channels.code), (sendings.status))
-            ORDER BY channels.code, sendings.status
-            SQL);
-        $channels = [];
-        $statuses = [];
-        foreach ($sendings as $row) {
-            if ($row->channel !== null) {
-                $channels[$row->channel] = $row->total;
-            } elseif ($row->status !== null) {
-                $statuses[$row->status] = $row->total;
-            }
-        }
-        $messages = Resource::Message->query()->select('status')->selectRaw('count(*) as total')
-            ->groupBy('status')->pluck('total', 'status')->all();
+        $counts = $this->metrics->counts(config('homer.metrics_cache_seconds') > 0);
 
-        return $this->gauge('homer_messages_statistics', 'Statistics of messages by statuses', 'Status', $this->statusCounts($messages))
-            .$this->gauge('homer_sendings_statistics_status', 'Statistics of sendings by statuses and type of channels', 'Status', $this->statusCounts($statuses))
-            .$this->gauge('homer_sendings_statistics_channel', 'Statistics of sendings by statuses and type of channels', 'Channel', $channels);
+        return $this->gauge('homer_messages_statistics', 'Statistics of messages by statuses', 'Status', $this->statusCounts($counts['messages']))
+            .$this->gauge('homer_sendings_statistics_status', 'Statistics of sendings by statuses and type of channels', 'Status', $this->statusCounts($counts['statuses']))
+            .$this->gauge('homer_sendings_statistics_channel', 'Statistics of sendings by statuses and type of channels', 'Channel', $counts['channels'])
+            .$this->oldestReadyGauge()
+            ."# HELP homer_metrics_snapshot_age_seconds Age of the scheduled totals when this scrape was generated. Zero means live totals.\n"
+            ."# TYPE homer_metrics_snapshot_age_seconds gauge\n"
+            .'homer_metrics_snapshot_age_seconds '.($counts['age'] ?? 0)."\n";
+    }
+
+    private function oldestReadyGauge(): string
+    {
+        $oldest = DB::selectOne(<<<'SQL'
+            WITH clock AS (SELECT ?::timestamptz AS at)
+            SELECT coalesce(floor(max(extract(epoch FROM (
+                clock.at - greatest(s."createdAt", s."mustBeSend", s."retryAt")
+            )))), 0)::bigint AS seconds
+            FROM sendings AS s CROSS JOIN clock
+            WHERE s.status IN (0, 1) AND NOT s."isDeleted" AND s.destination <> ''
+              AND s.expire > clock.at AND s."mustBeSend" <= clock.at
+              AND (s."retryAt" IS NULL OR s."retryAt" <= clock.at)
+              AND s."createdAt" <= clock.at
+              AND NOT EXISTS (
+                  SELECT 1 FROM messages AS m WHERE m.id = s.message AND m."isDeleted"
+              )
+            SQL, [now()]);
+        $name = 'homer_delivery_oldest_ready_seconds';
+
+        return "# HELP $name Seconds that the oldest ready sending has been eligible for delivery.\n"
+            ."# TYPE $name gauge\n".$name.' '.$oldest->seconds."\n";
     }
 
     private function statusCounts(array $counts): array
     {
         $result = [];
-        foreach (self::STATUSES as $code => $label) {
-            $result[$label] = $counts[$code] ?? 0;
+        foreach (NotificationStatus::cases() as $status) {
+            $result[$status->name] = $counts[$status->value] ?? 0;
         }
 
         return $result;
