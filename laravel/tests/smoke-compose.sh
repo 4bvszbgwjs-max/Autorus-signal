@@ -111,5 +111,5 @@ printf 'Readiness returns 503 during a database outage and recovers after restar
 
 # Verify rollback and re-application of the release migrations on disposable data.
 "${compose[@]}" stop consumer scheduler delivery
-"${compose[@]}" exec -T web php artisan migrate:rollback --step=10 --force --no-interaction
+"${compose[@]}" exec -T web php artisan migrate:rollback --step=12 --force --no-interaction
 "${compose[@]}" exec -T web php artisan migrate --force --no-interaction

@@ -60,23 +60,49 @@ final class NotificationTemplates
             if (array_key_exists($field, $input) || $template->{$column} === null) {
                 continue;
             }
-            $rendered[$field] = preg_replace_callback('/\{\{\s*([A-Za-z_][A-Za-z0-9_.-]*)\s*\}\}/',
-                function (array $match) use ($metadata, $field): string {
-                    $value = data_get($metadata, $match[1]);
-                    if (! is_scalar($value)) {
-                        throw ValidationException::withMessages(['metadata' => 'Missing or invalid template variable: '.$match[1]]);
-                    }
-
-                    return $field === 'htmlContent'
-                        ? htmlspecialchars((string) $value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')
-                        : (string) $value;
-                }, $template->{$column});
+            $rendered[$field] = $this->renderField($template->{$column}, $metadata, $field);
         }
 
         return Validator::make($rendered, self::contentRules())->validate() + [
             'templateVersion' => $template->version,
             'templateLocale' => $template->locale,
         ];
+    }
+
+    private function renderField(string $source, array $metadata, string $field): string
+    {
+        $limit = MaxContentBytes::LIMIT;
+        $output = '';
+        $offset = 0;
+        while (preg_match('/\{\{\s*([A-Za-z_][A-Za-z0-9_.-]*)\s*\}\}/', $source, $match, PREG_OFFSET_CAPTURE, $offset) === 1) {
+            [$placeholder, $position] = $match[0];
+            $path = $match[1][0];
+            $value = data_get($metadata, $path);
+            if (! is_scalar($value)) {
+                throw ValidationException::withMessages(['metadata' => 'Missing or invalid template variable: '.$path]);
+            }
+
+            $literalLength = $position - $offset;
+            $value = (string) $value;
+            $this->checkLength(strlen($output) + $literalLength + strlen($value), $limit, $field);
+            if ($field === 'htmlContent') {
+                $value = htmlspecialchars($value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+                $this->checkLength(strlen($output) + $literalLength + strlen($value), $limit, $field);
+            }
+            $output .= substr($source, $offset, $literalLength).$value;
+            $offset = $position + strlen($placeholder);
+        }
+
+        $this->checkLength(strlen($output) + strlen($source) - $offset, $limit, $field);
+
+        return $output.substr($source, $offset);
+    }
+
+    private function checkLength(int $length, int $limit, string $field): void
+    {
+        if ($length > $limit) {
+            throw ValidationException::withMessages([$field => 'The rendered field may not exceed 256 KiB.']);
+        }
     }
 
     private static function contentRules(): array

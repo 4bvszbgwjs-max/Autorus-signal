@@ -2,6 +2,7 @@
 
 namespace App\Notifications;
 
+use App\Http\JsonPayload;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
@@ -12,6 +13,7 @@ use Illuminate\Validation\ValidationException;
 final class MessageIntake
 {
     public function __construct(private readonly NotificationTemplates $templates) {}
+
     public function create(array $messages, bool $allowStatus = false): array
     {
         foreach ($messages as $index => $message) {
@@ -20,9 +22,9 @@ final class MessageIntake
 
         $rules = ['messages' => 'array|max:1000', 'messages.*' => 'required|array'];
         $fields = self::rules() + [
-            'templateCode' => 'required_with:messages.*.templateLocale,messages.*.templateVersion|string|alpha_dash:ascii|max:64',
-            'templateLocale' => ['string', 'max:35', NotificationTemplates::LOCALE],
-            'templateVersion' => 'integer|min:1|max:2147483647',
+            'templateCode' => 'nullable|required_with:messages.*.templateLocale,messages.*.templateVersion|string|alpha_dash:ascii|max:64',
+            'templateLocale' => ['nullable', 'string', 'max:35', NotificationTemplates::LOCALE],
+            'templateVersion' => 'nullable|integer|min:1|max:2147483647',
         ];
         if (! $allowStatus) {
             $fields['status'] = 'missing';
@@ -39,20 +41,36 @@ final class MessageIntake
                 $columns = [];
                 $now = now();
                 $templates = [];
-                foreach ($validated['messages'] as $message) {
+                $remainingTemplateBytes = JsonPayload::MAX_BYTES;
+                $events = array_map(static fn (array $message): string => ($message['eventId'] ?? '') !== ''
+                    ? $message['eventId'] : (string) Str::uuid(), $validated['messages']);
+                $keys = array_map(static fn (string $event): string => hash('sha256', $event), $events);
+                $reserved = $this->reserveEvents($keys);
+                foreach ($validated['messages'] as $index => $message) {
+                    if (! isset($reserved[$keys[$index]])) {
+                        continue;
+                    }
+                    unset($reserved[$keys[$index]]);
                     if (isset($message['templateCode'])) {
                         $code = $message['templateCode'];
                         $locale = strtolower($message['templateLocale'] ?? 'ru');
                         $version = isset($message['templateVersion']) ? (int) $message['templateVersion'] : null;
                         $cacheKey = $code.':'.$locale.':'.$version;
                         $template = $templates[$cacheKey] ??= $this->templates->find($code, $locale, $version);
-                        $message = array_replace($message, $this->templates->render($template, (array) ($message['metadata'] ?? []), $message));
+                        $rendered = $this->templates->render($template, (array) ($message['metadata'] ?? []), $message);
+                        $textFields = array_intersect_key($rendered, array_flip(['subject', 'shortContent', 'content', 'htmlContent']));
+                        foreach ($textFields as $text) {
+                            $remainingTemplateBytes -= strlen($text);
+                        }
+                        if ($remainingTemplateBytes < 0) {
+                            throw ValidationException::withMessages(['templateCode' => 'Rendered templates may not exceed 4 MiB per batch.']);
+                        }
+                        $message = array_replace($message, $rendered);
                     }
-                    $eventId = $message['eventId'] ?? '';
                     $row = [
                         ...Arr::except($message, ['eventId', 'channels', 'tags', 'metadata']),
                         'recipientId' => $message['recipientId'] ?? '',
-                        'eventId' => $eventId === '' ? (string) Str::uuid() : $eventId,
+                        'eventId' => $events[$index],
                         'uuid' => $message['uuid'] ?? (string) Str::uuid(),
                         'expire' => $message['expire'] ?? $now->copy()->addDay(),
                         'mustBeSend' => $message['mustBeSend'] ?? $now,
@@ -113,6 +131,22 @@ final class MessageIntake
             && ! is_array($message['metadata']) && ! $message['metadata'] instanceof \stdClass) {
             throw ValidationException::withMessages([$field => 'Metadata must be a JSON object or array.']);
         }
+    }
+
+    /** @return array<string, true> */
+    private function reserveEvents(array $keys): array
+    {
+        // Keep reservation, template rendering and message inserts in the same transaction.
+        $rows = DB::select(<<<'SQL'
+            INSERT INTO notification_event_receipts (event_key)
+            SELECT DISTINCT event_key
+            FROM jsonb_array_elements_text(CAST(? AS jsonb)) AS events(event_key)
+            ORDER BY event_key
+            ON CONFLICT DO NOTHING
+            RETURNING event_key
+            SQL, [json_encode(array_values($keys), JSON_THROW_ON_ERROR)], false);
+
+        return array_fill_keys(array_column($rows, 'event_key'), true);
     }
 
     private function insertBatch(array $rows, array $columns): array

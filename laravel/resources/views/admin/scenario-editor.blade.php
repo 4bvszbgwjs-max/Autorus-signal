@@ -81,7 +81,9 @@
         @endphp
         <div class="preview-result" role="status">
             <strong>Результат проверки</strong>
-            @if ($preview === [])
+            @if (session('scenario_preview_unsubscribed'))
+                <p>Получатель отказался от рекламных уведомлений.</p>
+            @elseif ($preview === [])
                 <p>Подходящих каналов нет.</p>
             @else
                 <ul>

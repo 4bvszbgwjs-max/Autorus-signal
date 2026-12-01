@@ -33,6 +33,7 @@ Route::prefix('admin')->name('admin.')->group(function () {
     Route::middleware(AdminAccess::class.':admin')->group(function () {
         Route::get('/dead-letters', [\App\Http\AdminDeadLetterController::class, 'index'])->name('dead-letters');
         Route::post('/dead-letters/replay', [\App\Http\AdminDeadLetterController::class, 'replay'])->name('dead-letters.replay');
+        Route::post('/dead-letters/quarantine', [\App\Http\AdminDeadLetterController::class, 'quarantine'])->name('dead-letters.quarantine');
         Route::get('/accounts', [AdminWorkspaceController::class, 'accounts'])->name('accounts');
         Route::get('/accounts/new', [AdminWorkspaceController::class, 'accountForm'])->name('account.create');
         Route::get('/accounts/{id}', [AdminWorkspaceController::class, 'accountForm'])->whereNumber('id')->name('account.edit');

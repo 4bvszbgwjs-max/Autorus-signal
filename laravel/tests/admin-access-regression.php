@@ -131,6 +131,18 @@ try {
         'code' => $channel, 'name' => 'Synthetic channel', 'sender' => 'notices', 'config' => 'fixture',
         'createdAt' => now(), 'updatedAt' => now(),
     ]);
+    DB::table('recipients')->where('id', $recipient)->update(['isSubscribe' => false]);
+    $preview = Request::create('/admin/scenario/preview', 'POST', [
+        'preview_phone' => 'review-fixture',
+        'fields' => ['messageType' => '2', 'channelsFirstOf' => json_encode([['channel' => $channel, 'isActive' => true]], JSON_THROW_ON_ERROR)],
+    ]);
+    $preview->setLaravelSession($admin->session());
+    $response = $guard->handle($preview, fn (Request $request) => $controller->preview(
+        $request, $app->make(App\Notifications\Directory::class), $app->make(App\Notifications\ScenarioRouting::class),
+    ), 'write');
+    if ($response->getSession()->get('scenario_preview') !== [] || ! $response->getSession()->get('scenario_preview_unsubscribed')) {
+        throw new RuntimeException('The preview did not report the same marketing opt-out as delivery.');
+    }
     $form = Request::create('/admin/channel/remove/'.$channel, 'POST');
     $form->setLaravelSession($admin->session());
     $response = $guard->handle($form, fn (Request $request) => $controller->delete($request, $transfer, 'channel', $channel), 'write');

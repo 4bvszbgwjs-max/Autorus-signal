@@ -41,7 +41,9 @@ final class NotificationRecords
                 return Resource::Message->serialize($query->first());
             }, 3);
         } catch (UniqueConstraintViolationException $exception) {
-            $field = str_contains($exception->errorInfo[2] ?? '', 'messages_eventid_unique') ? 'eventId' : 'uuid';
+            $detail = $exception->errorInfo[2] ?? '';
+            $field = str_contains($detail, 'messages_eventid_unique') || str_contains($detail, 'notification_event_receipts_pkey')
+                ? 'eventId' : 'uuid';
             throw ValidationException::withMessages([$field => 'This value is already in use.']);
         }
     }

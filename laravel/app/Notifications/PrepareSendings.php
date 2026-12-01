@@ -71,6 +71,7 @@ final class PrepareSendings
 
             $sendings = [];
             $prepared = [];
+            $blockedAddresses = null;
             foreach ($active as $message) {
                 $storedRecipient = $recipients->get($message->recipientId);
                 $recipient = $storedRecipient !== null && ! $storedRecipient->isDeleted ? $storedRecipient : null;
@@ -78,12 +79,20 @@ final class PrepareSendings
                 $scenario = $explicitScenario === null ? $defaults->get($message->type) : $byUuid->get($explicitScenario);
                 [$first, $every] = $scenarioRules[$scenario?->uuid] ?? [[], []];
                 $metadata = (array) json_decode($message->metadata, true, flags: JSON_THROW_ON_ERROR);
-                $rules = $this->routing->selectChannels($first, $every, $recipient, $available, $metadata);
+                $type = $message->type === MarketingDelivery::TYPE ? MarketingDelivery::TYPE : ($scenario ? $scenario->messageType : $message->type);
+                $marketing = $type === MarketingDelivery::TYPE;
+                $allowsDestination = null;
+                if ($marketing) {
+                    $blockedAddresses ??= MarketingDelivery::blockedAddresses($recipients->all());
+                    $allowsDestination = static fn (string $sender, string $destination): bool =>
+                        MarketingDelivery::denial($storedRecipient, $sender, $destination) === null
+                        && ! MarketingDelivery::isBlocked($blockedAddresses, $sender, $destination);
+                }
+                $rules = $this->routing->selectChannels($first, $every, $recipient, $available, $metadata, $allowsDestination);
                 $channels = $scenario === null && $explicitScenario === null
                     ? $requestedChannels[$message->id]
                     : array_map('strval', array_keys($rules));
-                $type = $message->type === 2 ? 2 : ($scenario ? $scenario->messageType : $message->type);
-                if ($type === 2 && $storedRecipient?->isSubscribe === false) {
+                if ($marketing && $storedRecipient?->isSubscribe === false) {
                     $channels = [];
                     Resource::Sending->query()->where('message', $message->id)->whereIn('status', [0, 1])->update([
                         'status' => NotificationStatus::UNSENT->value,
@@ -92,6 +101,7 @@ final class PrepareSendings
                         'updatedAt' => $now,
                     ]);
                 }
+                $selectedChannels = [];
                 foreach (array_unique($channels) as $code) {
                     $sender = $available->get($code);
                     if ($sender === null) {
@@ -99,9 +109,10 @@ final class PrepareSendings
                     }
                     $rule = $rules[$code] ?? [];
                     $destination = $this->routing->destination($metadata, $recipient, $rule, $sender);
-                    if ($destination === null) {
+                    if ($destination === null || ($allowsDestination !== null && ! $allowsDestination($sender, $destination))) {
                         continue;
                     }
+                    $selectedChannels[] = $code;
                     $sendings[] = [
                         'uuid' => '',
                         'message' => $message->id,
@@ -123,7 +134,7 @@ final class PrepareSendings
 
                 $prepared[] = [
                     'id' => $message->id,
-                    'channels' => $channels,
+                    'channels' => $marketing ? $selectedChannels : $channels,
                     'scenario_id' => $scenario?->uuid ?? $explicitScenario,
                     'type' => $type,
                 ];

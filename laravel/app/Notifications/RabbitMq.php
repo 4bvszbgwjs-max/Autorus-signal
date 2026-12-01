@@ -202,6 +202,16 @@ final class RabbitMq
 
     public function replayFailed(string $url, string $exchange): bool
     {
+        return $this->handleFailed($url, $exchange, quarantine: false);
+    }
+
+    public function quarantineFailed(string $url, string $exchange): bool
+    {
+        return $this->handleFailed($url, $exchange, quarantine: true);
+    }
+
+    private function handleFailed(string $url, string $exchange, bool $quarantine): bool
+    {
         $connection = $this->connect($url);
         try {
             $channel = $connection->channel();
@@ -210,23 +220,42 @@ final class RabbitMq
                 return false;
             }
 
-            $notifications = JsonPayload::objects($message->getBody());
-            if ($notifications === []) {
-                throw ValidationException::withMessages(['queue' => 'Пакет пуст. Проверьте данные в очереди.']);
-            }
-            foreach ($notifications as $notification) {
-                if (! is_string($notification->eventId ?? null) || trim($notification->eventId) === '') {
-                    throw ValidationException::withMessages(['queue' => 'У пакета нет стабильного eventId. Для безопасного повтора исправьте данные в очереди.']);
+            try {
+                $this->validateReplay($message);
+            } catch (ValidationException $error) {
+                if (! $quarantine) {
+                    throw $error;
                 }
+                $this->forwardIntake($connection, $exchange.'.invalid', $message, ['signal-intake-reason' => 'replay_validation']);
+                $message->ack();
+
+                return true;
             }
 
+            if ($quarantine) {
+                throw ValidationException::withMessages(['queue' => 'У пакета есть стабильные eventId. Используйте повторную обработку.']);
+            }
             $this->forwardIntake($connection, $exchange, $message, ['signal-intake-replayed' => true]);
             $message->ack();
 
             return true;
         } finally {
-            // Any failed replay leaves the original unacknowledged.
+            // Any failed operation leaves the original unacknowledged.
             $this->close($connection);
+        }
+    }
+
+    private function validateReplay(AMQPMessage $message): void
+    {
+        $notifications = JsonPayload::objects($message->getBody());
+        if ($notifications === []) {
+            throw ValidationException::withMessages(['queue' => 'Пакет пуст. Переместите его в invalid.']);
+        }
+        foreach ($notifications as $notification) {
+            $event = $notification->eventId ?? null;
+            if (! is_string($event) || trim($event) === '' || mb_strlen($event) > 200) {
+                throw ValidationException::withMessages(['queue' => 'У пакета нет допустимого стабильного eventId. Переместите его в invalid.']);
+            }
         }
     }
 

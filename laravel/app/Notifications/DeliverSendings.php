@@ -59,10 +59,15 @@ final class DeliverSendings
             return ['skipped', ['status' => NotificationStatus::UNSENT->value, 'deliveryError' => 'message_deleted']];
         }
         $recipient = $message !== null && $message->recipientId !== ''
-            ? Resource::Recipient->query()->where('phone', $message->recipientId)->first(['isSubscribe', 'quietHours'])
+            ? Resource::Recipient->query()->where('phone', $message->recipientId)->first()
             : null;
-        if ($message?->type === 2 && $recipient?->isSubscribe === false) {
-            return ['skipped', ['status' => NotificationStatus::UNSENT->value, 'deliveryError' => 'recipient_unsubscribed']];
+        $marketing = $message?->type === MarketingDelivery::TYPE || ($message?->scenario_id !== null
+            && Resource::Scenario->query()->where('uuid', $message->scenario_id)->where('messageType', MarketingDelivery::TYPE)->exists());
+        if ($marketing) {
+            $denial = MarketingDelivery::denial($recipient, $channel->sender, $sending->destination);
+            if ($denial !== null || MarketingDelivery::isAddressOptedOut($channel->sender, $sending->destination)) {
+                return ['skipped', ['status' => NotificationStatus::UNSENT->value, 'deliveryError' => $denial ?? 'recipient_unsubscribed']];
+            }
         }
 
         $allowedAt = QuietHours::nextAllowed($recipient?->quietHours, now());

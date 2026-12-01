@@ -6,6 +6,7 @@ use App\Admin\AdminAccounts;
 use App\Notifications\AdminSpreadsheet;
 use App\Notifications\AdminTransfer;
 use App\Notifications\Directory;
+use App\Notifications\MarketingDelivery;
 use App\Notifications\Resource;
 use App\Notifications\ScenarioRouting;
 use Illuminate\Http\Request;
@@ -117,7 +118,12 @@ final class AdminController
         if (! ($record['isDeleted'] ?? false)) {
             $first = json_decode(json_encode($record['channelsFirstOf'] ?? [], JSON_THROW_ON_ERROR), true, flags: JSON_THROW_ON_ERROR);
             $every = json_decode(json_encode($record['channelsEveryOf'] ?? [], JSON_THROW_ON_ERROR), true, flags: JSON_THROW_ON_ERROR);
-            $rules = $routing->selectChannels($first, $every, $recipient, $available, $metadata);
+            $allowsDestination = (int) ($record['messageType'] ?? 0) === MarketingDelivery::TYPE
+                ? static fn (string $sender, string $destination): bool =>
+                    MarketingDelivery::denial($recipient, $sender, $destination) === null
+                    && ! MarketingDelivery::isAddressOptedOut($sender, $destination)
+                : null;
+            $rules = $routing->selectChannels($first, $every, $recipient, $available, $metadata, $allowsDestination);
             foreach ($rules as $code => $rule) {
                 $selection[] = [
                     'code' => $code,
@@ -126,7 +132,8 @@ final class AdminController
             }
         }
 
-        return $response->with('scenario_preview', $selection);
+        return $response->with('scenario_preview', $selection)
+            ->with('scenario_preview_unsubscribed', (int) ($record['messageType'] ?? 0) === MarketingDelivery::TYPE && $recipient->isSubscribe === false);
     }
 
     private function scenarioChannels()

@@ -744,6 +744,95 @@ $cases = [
             throw new RuntimeException('Marketing already queued before opt-out was not cancelled.');
         }
     },
+    'marketing cannot select another contact through metadata or bypass preparation' => function () use ($app, $request, $createChannel): void {
+        $email = $createChannel('builtinEmail');
+        $sms = $createChannel('smsIdgtl');
+        $person = $request('POST', 'recipient', [
+            'phone' => 'bound-marketing-fixture', 'email' => 'bound@example.invalid', 'isSubscribe' => true,
+        ], 201)['data'];
+        $request('POST', 'recipient', [
+            'phone' => 'opted-out-marketing-fixture', 'email' => 'opted-out@example.invalid', 'isSubscribe' => false,
+        ], 201);
+        $scenario = $request('POST', 'scenario', [
+            'messageType' => 2,
+            'channelsFirstOf' => [
+                ['channel' => $email, 'isActive' => true, 'destinationFieldPath' => 'email'],
+                ['channel' => $sms, 'isActive' => true],
+            ],
+        ], 201)['data'];
+        $payload = ['scenario_id' => $scenario['uuid'], 'metadata' => ['email' => 'opted-out@example.invalid']];
+        $anonymous = $request('POST', 'message', $payload, 200)['data'][0];
+        $known = $request('POST', 'message', $payload + ['recipientId' => $person['phone']], 200)['data'][0];
+
+        $manual = $request('POST', 'sending', [
+            'message' => $known['id'], 'channel' => $email, 'content' => 'Fixture',
+            'destination' => 'opted-out@example.invalid',
+        ], 201)['data'];
+        $app->make(App\Notifications\DeliverSendings::class)->batch(1);
+        if (DB::table('sendings')->where('id', $manual['id'])->value('deliveryError') !== 'marketing_destination_unverified') {
+            throw new RuntimeException('An explicitly linked marketing scenario was bypassed before preparation.');
+        }
+
+        $app->make(PrepareSendings::class)->batch(10);
+        if (DB::table('sendings')->where('message', $anonymous['id'])->exists()
+            || ! DB::table('sendings')->where('message', $known['id'])->where('channel', $sms)->where('destination', $person['phone'])->exists()
+            || DB::table('messages')->where('id', $known['id'])->value('channels') !== json_encode([$sms])) {
+            throw new RuntimeException('The marketing route accepted an unverified address or ignored an eligible fallback.');
+        }
+
+        $sameAddress = $request('POST', 'recipient', [
+            'phone' => 'same-address-fixture', 'email' => 'BOUND@example.invalid', 'isSubscribe' => true,
+        ], 201)['data'];
+        $request('POST', 'recipient', ['phone' => ' +7 (901) 123-45-67 ', 'isSubscribe' => false], 201);
+        if (! App\Notifications\MarketingDelivery::isAddressOptedOut('smsIdgtl', '+79011234567')) {
+            throw new RuntimeException('An alternate phone format did not respect opt-out.');
+        }
+        $scheduled = $request('POST', 'message', ['type' => 2, 'recipientId' => $person['phone'], 'channels' => [$email]], 200)['data'][0];
+        $app->make(PrepareSendings::class)->batch(10);
+        $request('PATCH', 'recipient/'.$sameAddress['id'], ['isSubscribe' => false], 200);
+        $app->make(App\Notifications\DeliverSendings::class)->batch(10);
+        if (DB::table('sendings')->where('message', $scheduled['id'])->value('deliveryError') !== 'recipient_unsubscribed') {
+            throw new RuntimeException('A queued shared email did not respect a later opt-out with different casing.');
+        }
+    },
+    'event receipts survive removal and avoid re-rendering accepted events' => function () use ($app, $request): void {
+        $templates = $app->make(App\Notifications\NotificationTemplates::class);
+        $templates->publish(['code' => 'receipt-fixture', 'locale' => 'ru', 'content' => '{{ first }}']);
+        $original = ['eventId' => 'receipt-fixture', 'templateCode' => 'receipt-fixture', 'metadata' => ['first' => 'Original']];
+        $first = $request('POST', 'message', $original, 200)['data'][0];
+        $templates->publish(['code' => 'receipt-fixture', 'locale' => 'ru', 'content' => '{{ new_variable }}']);
+        $request('DELETE', 'message/'.$first['id'], [], 204);
+        $fresh = ['eventId' => 'receipt-fresh', 'content' => 'New notification'];
+        $retry = $request('POST', 'message', [$original, $fresh], 200);
+        if ($retry['meta']['duplicates'] !== 1 || array_column($retry['data'], 'eventId') !== ['receipt-fresh']
+            || DB::table('messages')->where('eventId', $original['eventId'])->exists()) {
+            throw new RuntimeException('A deleted receipt was replayed, re-rendered or blocked unrelated notifications.');
+        }
+
+        $firstFresh = $retry['data'][0];
+        $request('PATCH', 'message/'.$firstFresh['id'], ['eventId' => 'receipt-renamed'], 200);
+        $request('DELETE', 'message/'.$firstFresh['id'], [], 204);
+        if ($request('POST', 'message', [$fresh, ['eventId' => 'receipt-renamed']], 200)['meta']['duplicates'] !== 2) {
+            throw new RuntimeException('Changing an event ID removed its original or replacement receipt.');
+        }
+    },
+    'template rendering checks expansion and rolls back a rejected receipt' => function () use ($app, $request): void {
+        $templates = $app->make(App\Notifications\NotificationTemplates::class);
+        $templates->publish(['code' => 'bounded-fixture', 'locale' => 'ru', 'htmlContent' => '{{ data }}{{ data }}']);
+        $message = ['eventId' => 'bounded-fixture', 'templateCode' => 'bounded-fixture'];
+        $request('POST', 'message', $message + ['metadata' => ['data' => str_repeat('&', 30_000)]], 400);
+        $accepted = $request('POST', 'message', $message + ['metadata' => ['data' => '&']], 200);
+        if ($accepted['data'][0]['htmlContent'] !== '&amp;&amp;') {
+            throw new RuntimeException('A rejected render left a receipt or changed HTML escaping.');
+        }
+
+        $templates->publish(['code' => 'bounded-batch', 'locale' => 'ru', 'content' => str_repeat('A', 250_000)]);
+        $batch = array_map(fn (int $id) => ['eventId' => 'bounded-batch-'.$id, 'templateCode' => 'bounded-batch'], range(1, 17));
+        $request('POST', 'message', $batch, 400);
+        if (DB::table('messages')->where('eventId', 'like', 'bounded-batch-%')->exists()) {
+            throw new RuntimeException('Template batch render overflow left a partial batch.');
+        }
+    },
     'quiet hours defer the sending without exhausting retries' => function () use ($app, $request, $createChannel): void {
         $quiet = ['timezone' => 'Europe/Moscow', 'start' => '22:00', 'end' => '08:00'];
         $channel = $createChannel();

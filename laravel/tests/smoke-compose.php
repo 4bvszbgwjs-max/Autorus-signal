@@ -181,6 +181,21 @@ try {
         }
     }
 
+    $rabbit->publish($url, '', $recoveryExchange.'.failed', ['eventId' => 'next-safe-replay'], 'next-safe-replay');
+    if (! $rabbit->quarantineFailed($url, $recoveryExchange)) {
+        throw new RuntimeException('The incompatible head packet could not be moved to quarantine.');
+    }
+    $quarantined = $channel->basic_get($recoveryExchange.'.invalid', true);
+    if ($quarantined?->get('message_id') !== 'unsafe-replay'
+        || $quarantined->get('application_headers')->getNativeData()['signal-intake-reason'] !== 'replay_validation'
+        || ! $rabbit->replayFailed($url, $recoveryExchange)) {
+        throw new RuntimeException('Quarantine dropped the packet or left the valid packet blocked.');
+    }
+    $rabbit->consume($intake, $url, $recoveryExchange, once: true);
+    if (DB::table('messages')->where('eventId', 'next-safe-replay')->count() !== 1) {
+        throw new RuntimeException('The packet behind the quarantined payload did not reach intake.');
+    }
+
     $sqlstate = '3D000';
     $failures = 1;
     $attempts = 0;

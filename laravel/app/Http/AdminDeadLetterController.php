@@ -28,24 +28,37 @@ final class AdminDeadLetterController
 
     public function replay(Request $request, RabbitMq $rabbit)
     {
+        return $this->process($request, $rabbit, quarantine: false);
+    }
+
+    public function quarantine(Request $request, RabbitMq $rabbit)
+    {
+        return $this->process($request, $rabbit, quarantine: true);
+    }
+
+    private function process(Request $request, RabbitMq $rabbit, bool $quarantine)
+    {
         $url = (string) config('homer.rabbitmq_url');
         $exchange = (string) config('homer.rabbitmq_exchange');
         abort_if($url === '' || $exchange === '', 503);
         try {
-            $replayed = $rabbit->replayFailed($url, $exchange);
+            $processed = $quarantine ? $rabbit->quarantineFailed($url, $exchange) : $rabbit->replayFailed($url, $exchange);
         } catch (ValidationException $error) {
             return back()->withErrors($error->errors());
         } catch (Throwable $error) {
             logger()->warning('Dead-letter replay unavailable.', ['error_class' => $error::class]);
 
-            return back()->withErrors(['queue' => 'Брокер не подтвердил повтор. Проверьте состояние очереди.']);
+            return back()->withErrors(['queue' => 'Брокер не подтвердил операцию. Проверьте состояние очереди.']);
         }
 
-        if ($replayed) {
+        if ($processed) {
             $actor = $request->attributes->get('admin');
-            AdminAccounts::audit($actor->login, 'replay', 'dead_letter', count: 1, actorId: $actor->id ?? null);
+            AdminAccounts::audit($actor->login, $quarantine ? 'quarantine' : 'replay', 'dead_letter', count: 1, actorId: $actor->id ?? null);
         }
 
-        return back()->with('status', $replayed ? 'Пакет поставлен на повторную обработку.' : 'Очередь ошибок пуста.');
+        $status = ! $processed ? 'Очередь ошибок пуста.'
+            : ($quarantine ? 'Пакет перенесён в invalid.' : 'Пакет поставлен на повторную обработку.');
+
+        return back()->with('status', $status);
     }
 }

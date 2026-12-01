@@ -16,6 +16,10 @@
                 @csrf
                 <button class="button primary" type="submit" @disabled(!($counts['failed'] ?? 0))>Повторить следующий пакет</button>
             </form>
+            <form method="post" action="{{ route('admin.dead-letters.quarantine') }}" data-confirm="Переместить следующий пакет без допустимого eventId в invalid?">
+                @csrf
+                <button class="button" type="submit" @disabled(!($counts['failed'] ?? 0))>Перенести неподходящий пакет в invalid</button>
+            </form>
         @endif
     </section>
 @elseif ($panel === 'templates')

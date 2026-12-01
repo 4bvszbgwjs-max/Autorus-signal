@@ -74,6 +74,13 @@ try {
     if ($message['recipientId'] !== '' || $transfer->import(Resource::Message, [(object) $message]) !== 1) {
         throw new RuntimeException('Could not reimport a message with no recipient ID.');
     }
+    $exported = json_decode(json_encode($message, JSON_THROW_ON_ERROR), flags: JSON_THROW_ON_ERROR);
+    $exported->eventId = (string) Str::uuid();
+    $exported->uuid = (string) Str::uuid();
+    if ($transfer->import(Resource::Message, [$exported]) !== 1
+        || ! DB::table('messages')->where('eventId', $exported->eventId)->whereNull('templateCode')->exists()) {
+        throw new RuntimeException('A JSON export with null template provenance could not create a new ordinary message.');
+    }
     try {
         $unexpected = $sheets->writeXlsx(Resource::Message);
         unlink($unexpected);
